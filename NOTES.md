@@ -3,6 +3,24 @@
 Newest first within each milestone. Numbers are from the dev machine unless stated
 (Apple M4 Pro, macOS 26.6) — the PRD's reference machine is an M1 MacBook Air.
 
+## Linux: transparent window under a user GTK stylesheet (2026-12-07)
+
+**Machine:** Ubuntu 26.04, GNOME Shell 50 on Wayland, GTK 3.24, WebKitGTK 2.52, with a full theme
+imported from `~/.config/gtk-3.0/gtk.css`.
+
+pywebview clears the window background at application priority (600). A stylesheet in
+`~/.config/gtk-3.0/gtk.css` loads at user priority (800), so a theme that colours `.background`
+left the window opaque and *Transparent background* showed the theme colour, not the desktop.
+`window_gtk.force_transparent_background` adds a provider at user priority + 1 to the window, its
+scrolled window and the web view; a provider on a widget's own style context styles that widget
+only. Measured by rendering an empty window with `Gtk.Widget.draw`: the centre pixel went from
+`rgba(18, 15, 26, 255)` to `rgba(0, 0, 0, 0)`.
+
+Client-side decorations (GNOME; Hyprland decorates server-side): turning *Borderless* on while
+running removes the title bar. A window **launched** borderless has no decoration to bring back:
+turning the option off insets the content by the shadow width and shows no title bar until the
+next launch. Not fixed.
+
 ## Local-file player (2026-11-19)
 
 The `player` source ("Files") plays local audio files and feeds the analysis the samples it sends
