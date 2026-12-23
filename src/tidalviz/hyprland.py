@@ -48,34 +48,67 @@ def window_visible(clients: Any, monitors: Any, pid: int, *, screencast: bool = 
     """
     if screencast or not isinstance(clients, list) or not isinstance(monitors, list):
         return True
-    shown: set[int] = set()
-    for m in _dicts(cast(list[Any], monitors)):
-        for key in ("activeWorkspace", "specialWorkspace"):
-            ws_id = _workspace_id(m.get(key))
-            if ws_id is not None and ws_id != 0:  # specialWorkspace id 0: none open
-                shown.add(ws_id)
+    shown = _shown(cast(list[Any], monitors))
     if not shown:
         return True
-    ours = [c for c in _dicts(cast(list[Any], clients)) if c.get("pid") == pid]
+    ours = _ours(cast(list[Any], clients), pid)
     return not ours or any(_on_screen(c, shown) for c in ours)
+
+
+def unreadable_reply(clients: list[Any], monitors: list[Any], pid: int) -> str | None:
+    """Why `window_visible` had to assume "visible" for want of a workspace it can name (a
+    Hyprland version that spells workspaces another way), or None."""
+    if monitors and not _shown(monitors):
+        return "no monitor reply names a workspace"
+    for c in _ours(clients, pid):
+        on_a_workspace = c.get("mapped") is not False and c.get("pinned") is not True
+        if on_a_workspace and _workspace_key(c.get("workspace")) is None:
+            return f"our window's workspace can't be read: {c.get('workspace')!r}"
+    return None
 
 
 def _dicts(items: list[Any]) -> list[dict[str, Any]]:
     return [cast(dict[str, Any], x) for x in items if isinstance(x, dict)]
 
 
-def _workspace_id(ws: Any) -> int | None:
-    ws_id = cast(dict[str, Any], ws).get("id") if isinstance(ws, dict) else None
-    return ws_id if isinstance(ws_id, int) and not isinstance(ws_id, bool) else None
+def _ours(clients: list[Any], pid: int) -> list[dict[str, Any]]:
+    return [c for c in _dicts(clients) if c.get("pid") == pid]
 
 
-def _on_screen(c: dict[str, Any], shown: set[int]) -> bool:
+def _shown(monitors: list[Any]) -> set[str | int]:
+    """The workspaces some monitor shows: its active one and its open special one."""
+    keys = (
+        _workspace_key(m.get(key))
+        for m in _dicts(monitors)
+        for key in ("activeWorkspace", "specialWorkspace")
+    )
+    return {k for k in keys if k is not None}
+
+
+def _workspace_key(ws: Any) -> str | int | None:
+    """What names a workspace in both replies, or None for none (or an unknown shape).
+
+    0.57 gives every workspace an `address` ("" when no special one is open) and only numbered
+    ones an `id`; 0.56 has no `address`, and `id` 0 when no special workspace is open."""
+    if not isinstance(ws, dict):
+        return None
+    d = cast(dict[str, Any], ws)
+    if "address" in d:
+        address = d["address"]
+        return address if isinstance(address, str) and address else None
+    ws_id = d.get("id")
+    if isinstance(ws_id, int) and not isinstance(ws_id, bool) and ws_id != 0:
+        return ws_id
+    return None
+
+
+def _on_screen(c: dict[str, Any], shown: set[str | int]) -> bool:
     if c.get("mapped") is False:
         return False
     if c.get("pinned") is True:
         return True
-    ws_id = _workspace_id(c.get("workspace"))
-    return ws_id is None or ws_id in shown
+    key = _workspace_key(c.get("workspace"))
+    return key is None or key in shown
 
 
 class HyprlandWatcher:
@@ -98,10 +131,12 @@ class HyprlandWatcher:
         backoff: Sequence[float] = BACKOFF_S,
         timeout: float = TIMEOUT_S,
         stable_after: float = STABLE_S,
+        on_look: Callable[[], None] | None = None,
     ) -> None:
         self.socket_dir = socket_dir
         self._pid = pid
         self._on_change = on_change
+        self._on_look = on_look
         self._debounce = debounce
         self._backoff = tuple(backoff)
         self._timeout = timeout
@@ -197,13 +232,23 @@ class HyprlandWatcher:
             clients = await self._request("j/clients")
             monitors = await self._request("j/monitors")
             visible = window_visible(clients, monitors, self._pid, screencast=self._screencasts > 0)
+            problem = unreadable_reply(clients, monitors, self._pid)
         except Exception as e:  # unreachable, slow, or a reply that breaks json (RecursionError)
             self._report(f"Hyprland request failed ({e!r})")
+            self._set(True)
+            return
+        if problem:  # not a healthy look: `_warned` stays, so this is said once
+            self._report(problem)
             self._set(True)
             return
         if self._stable():
             self._warned = False
         self._set(visible)
+        if self._on_look is not None:  # our window may have moved without changing visibility
+            try:
+                self._on_look()
+            except Exception:
+                log.exception("Hyprland look callback failed")
 
     async def _request(self, command: str) -> list[Any]:
         """One request on `.socket.sock` (Hyprland answers, then closes). JSON list or raises."""
@@ -251,7 +296,11 @@ class HyprlandWatcher:
 
 
 def watcher_from_env(
-    pid: int, on_change: Callable[[bool], None], env: Mapping[str, str] = os.environ
+    pid: int,
+    on_change: Callable[[bool], None],
+    env: Mapping[str, str] = os.environ,
+    *,
+    on_look: Callable[[], None] | None = None,
 ) -> HyprlandWatcher | None:
     """A watcher for the Hyprland session in ``env``, or None outside Hyprland or when
     ``TIDALVIZ_HYPRLAND_VISIBILITY=0`` opts out."""
@@ -259,4 +308,4 @@ def watcher_from_env(
     if not signature or env.get("TIDALVIZ_HYPRLAND_VISIBILITY") == "0":
         return None
     runtime = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-    return HyprlandWatcher(Path(runtime) / "hypr" / signature, pid, on_change)
+    return HyprlandWatcher(Path(runtime) / "hypr" / signature, pid, on_change, on_look=on_look)

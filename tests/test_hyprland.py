@@ -1,11 +1,18 @@
 """Hyprland window visibility (Linux): the decision as a pure function over `j/clients` and
-`j/monitors` replies (hand-written in Hyprland 0.56's schema, only the fields that matter)."""
+`j/monitors` replies: hand-written in Hyprland 0.56's schema (only the fields that matter), and
+in 0.57's, where a workspace has an `address` and only numbered ones have an `id` (a capture in
+tests/fixtures/; the other shapes follow 0.57.2's src/ipc/s1/Commands.cpp)."""
 
+import json
+from pathlib import Path
 from typing import Any
 
-from tidalviz.hyprland import window_visible
+from tidalviz.hyprland import unreadable_reply, window_visible
 
 PID = 4242
+CAPTURE = json.loads(
+    (Path(__file__).parent / "fixtures" / "hyprland-0.57.2-hidden-special.json").read_text()
+)
 
 
 def client(workspace: int, *, pid: int = PID, **extra: Any) -> dict[str, Any]:
@@ -86,3 +93,56 @@ def test_fails_open_when_our_window_is_missing_or_the_replies_are_unexpected():
     assert window_visible([client(21)], [], PID) is True  # no monitor list: can't tell
     assert window_visible([{**client(21), "workspace": None}], MONITORS, PID) is True
     assert window_visible(["junk", client(21)], [7, *MONITORS], PID) is False
+
+
+def ws57(address: str = "") -> dict[str, Any]:
+    """A workspace as 0.57 spells it; "" is "no special workspace open"."""
+    if not address:
+        return {"address": "", "type": "", "name": ""}
+    special = address.startswith("special:")
+    ws: dict[str, Any] = {"address": address}
+    if address.isdigit():
+        ws["id"] = int(address)
+    return {**ws, "type": "special" if special else "normal", "name": address}
+
+
+def client57(address: str, **extra: Any) -> dict[str, Any]:
+    return {**client(1), "workspace": ws57(address), **extra}
+
+
+def monitor57(active: str, special: str = "") -> dict[str, Any]:
+    return {"name": "OUT", "activeWorkspace": ws57(active), "specialWorkspace": ws57(special)}
+
+
+def test_057_captured_window_on_a_never_shown_special_workspace_is_hidden():
+    assert window_visible(CAPTURE["clients"], CAPTURE["monitors"], PID) is False
+    assert unreadable_reply(CAPTURE["clients"], CAPTURE["monitors"], PID) is None
+
+
+def test_057_special_workspace_open_and_closed():
+    ours = [client57("special:magic")]
+    assert window_visible(ours, [monitor57("1", "special:magic"), monitor57("4")], PID) is True
+    assert window_visible(ours, [monitor57("1", "special:other"), monitor57("4")], PID) is False
+    assert window_visible(ours, [monitor57("1"), monitor57("4")], PID) is False
+
+
+def test_057_numbered_and_named_regular_workspaces():
+    monitors = [monitor57("2"), monitor57("web")]
+    for address, shown in (("2", True), ("web", True), ("3", False), ("mail", False)):
+        assert window_visible([client57(address)], monitors, PID) is shown, address
+
+
+def test_a_workspace_in_an_unknown_shape_reads_as_visible_and_says_so():
+    unknown = {**client(1), "workspace": {"handle": "x", "name": "x"}}
+    assert window_visible([unknown], MONITORS, PID) is True
+    assert "workspace" in str(unreadable_reply([unknown], MONITORS, PID))
+    monitors = [{"name": "OUT", "activeWorkspace": {"handle": "x"}}]
+    assert window_visible([client(21)], monitors, PID) is True
+    assert "monitor" in str(unreadable_reply([client(21)], monitors, PID))
+
+
+def test_nothing_is_unreadable_about_normal_replies_or_windows_not_on_a_workspace():
+    assert unreadable_reply([client(21)], MONITORS, PID) is None
+    assert unreadable_reply([client(1, pid=PID + 1)], MONITORS, PID) is None  # not mapped yet
+    assert unreadable_reply([client57("", mapped=False)], [monitor57("1")], PID) is None
+    assert unreadable_reply([client(21)], [], PID) is None
