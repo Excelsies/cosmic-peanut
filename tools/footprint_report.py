@@ -18,7 +18,8 @@ from typing import Any
 from tools import footprint_proc as fp
 
 MB = 1024 * 1024
-SCHEMA = 2  # artifact layout; older artifacts lack fields the checks below rely on
+SCHEMA = 3  # artifact layout; 3 changed `transitions` (draw-based windows), nothing summarized
+COMPARABLE_SCHEMAS = (2, SCHEMA)  # older ones lack fields the checks below rely on
 
 
 def _stats(xs: Sequence[float]) -> dict[str, float]:
@@ -194,8 +195,10 @@ class ArtifactError(ValueError):
 
 
 def validate_artifact(doc: Mapping[str, Any], name: str = "artifact") -> None:
-    if doc.get("schema") != SCHEMA:
-        raise ArtifactError(f"{name}: schema {doc.get('schema')!r}, need {SCHEMA} (re-run it)")
+    if doc.get("schema") not in COMPARABLE_SCHEMAS:
+        raise ArtifactError(
+            f"{name}: schema {doc.get('schema')!r}, need one of {COMPARABLE_SCHEMAS} (re-run it)"
+        )
     if not doc.get("read"):
         raise ArtifactError(f"{name}: no `read` field (sampling failures not recorded)")
     if doc.get("error"):
@@ -356,6 +359,14 @@ class SetComparison:
     warnings: list[str]
 
 
+def _placing(path: Path) -> dict[str, str | None]:
+    """What the window was drawn at; None where the artifact does not say."""
+    doc = json.loads(path.read_text())
+    size = (doc.get("config") or {}).get("window_size")
+    monitor = (doc.get("monitor") or {}).get("name")
+    return {"window_size": None if size is None else str(size), "monitor": monitor}
+
+
 def compare_sets(
     a: Sequence[Path],
     b: Sequence[Path],
@@ -384,6 +395,11 @@ def compare_sets(
             f"the sides were taken in different memory regimes ({sorted(reg)}): resident and anon "
             "numbers are not comparable"
         )
+    placings = [_placing(p) for p in [*a, *b]]
+    for key in ("window_size", "monitor"):
+        values = sorted({v for p in placings if (v := p[key]) is not None})
+        if len(values) > 1:
+            warnings.append(f"the runs differ in {key}: {values}")
     sp_a, sp_b = spread(runs_a), spread(runs_b)
     mean_a = {k: v.mean for k, v in sp_a.items()}
     mean_b = {k: v.mean for k, v in sp_b.items()}

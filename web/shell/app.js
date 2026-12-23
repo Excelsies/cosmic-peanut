@@ -546,6 +546,8 @@ export function createApp(deps) {
         break;
       }
       case "perf": {
+        // A throttled one is about to be clicked: its pointer stays on until then.
+        if (!e.throttled) takeBackFocus();
         const shell = pluginHost.shellStats();
         hud.setPerf(e.perf);
         hud.setShellMs(shell.p50);
@@ -561,9 +563,16 @@ export function createApp(deps) {
           renderScale: p.renderScale,
           dropped: p.dropped,
           throttled: e.throttled,
+          clickable: e.clickable,
         });
         break;
       }
+      case "unthrottle":
+        send({ type: "unthrottle", key: e.key });
+        break;
+      case "clickEnded":
+        takeBackFocus();
+        break;
       case "onsetSeen":
         send({ type: "onsetSeen", frameIndex: e.frameIndex });
         break;
@@ -679,16 +688,17 @@ export function createApp(deps) {
   doc.addEventListener("keydown", onKey);
   // A click that lands in a plugin iframe (see the throttle note in pluginHost.js) moves keyboard
   // focus into it, and the shell's keys would stop working. Plugins take no keyboard input, so
-  // take focus straight back.
-  doc.defaultView?.addEventListener("blur", () => {
-    setTimeout(() => {
-      const el = doc.activeElement;
-      if (el instanceof HTMLIFrameElement && stage.contains(el)) {
-        el.blur();
-        doc.defaultView?.focus();
-      }
-    }, 0);
-  });
+  // take focus straight back: `blur` says so while the window is focused; otherwise nothing does
+  // (WebKitGTK gives the parent no `focus` event afterwards either), so the click window's end and
+  // the plugin's next perf report look instead.
+  function takeBackFocus() {
+    const el = doc.activeElement;
+    if (!(el instanceof HTMLIFrameElement && stage.contains(el))) return;
+    el.blur();
+    doc.defaultView?.focus(); // WebKit keeps the keys in the frame after blur() alone
+    pluginHost.clickLanded();
+  }
+  doc.defaultView?.addEventListener("blur", () => setTimeout(takeBackFocus, 0));
   /** Plugins stop rendering, ready timers and auto-cycle wait, the host's watchdog pauses. */
   function applyVisibility() {
     const v = visible();

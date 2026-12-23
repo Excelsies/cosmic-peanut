@@ -135,4 +135,4 @@ def test_every_run_option_given_on_the_command_line_reaches_the_run_options():
         ["--y"],
     )
     assert o.probe is True and o.tracemalloc and o.blank_page == "about:blank"
-    assert o.visible is False and o.skip_actions == {"zeroscan"}
+    assert o.spot is None and o.skip_actions == {"zeroscan"}

@@ -1,0 +1,79 @@
+{
+ "captured": "Hyprland 0.57.2, window on special:cpperf, never shown; pid replaced, monitors trimmed",
+ "clients": [
+  {
+   "address": "0x55693a48af60",
+   "mapped": true,
+   "hidden": false,
+   "visible": false,
+   "acceptsInput": true,
+   "at": [
+    3200,
+    378
+   ],
+   "size": [
+    1280,
+    720
+   ],
+   "workspace": {
+    "address": "special:cpperf",
+    "type": "special",
+    "name": "special:cpperf"
+   },
+   "floating": true,
+   "monitor": 1,
+   "class": "footprint_app.py",
+   "title": "Tidalviz",
+   "initialClass": "footprint_app.py",
+   "initialTitle": "Tidalviz",
+   "pid": 4242,
+   "xwayland": false,
+   "pinned": false,
+   "pinFullscreened": false,
+   "fullscreen": 0,
+   "fullscreenClient": 0,
+   "fullscreenHandler": "default",
+   "allowedOverFullscreen": true,
+   "grouped": [],
+   "tags": [],
+   "swallowing": "0x0",
+   "focusHistoryID": 33,
+   "inhibitingIdle": false,
+   "xdgTag": "",
+   "xdgDescription": "",
+   "contentType": "none",
+   "tearingHint": false,
+   "stableId": "18000369"
+  }
+ ],
+ "monitors": [
+  {
+   "name": "HDMI-A-1",
+   "activeWorkspace": {
+    "address": "2",
+    "id": 2,
+    "type": "normal",
+    "name": "2"
+   },
+   "specialWorkspace": {
+    "address": "",
+    "type": "",
+    "name": ""
+   }
+  },
+  {
+   "name": "DP-1",
+   "activeWorkspace": {
+    "address": "4",
+    "id": 4,
+    "type": "normal",
+    "name": "4"
+   },
+   "specialWorkspace": {
+    "address": "",
+    "type": "",
+    "name": ""
+   }
+  }
+ ]
+}

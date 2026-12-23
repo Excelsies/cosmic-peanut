@@ -16,7 +16,7 @@ import pytest
 import pytest_asyncio
 
 from tests.test_hyprland import MONITORS, PID, client
-from tidalviz.hyprland import HyprlandWatcher, watcher_from_env
+from tidalviz.hyprland import STABLE_S, HyprlandWatcher, watcher_from_env
 
 
 class FakeHyprland:
@@ -103,12 +103,14 @@ async def until(cond: Callable[[], bool], timeout: float = 2.0) -> None:
 
 
 @pytest_asyncio.fixture
-async def watch(folder: Path) -> AsyncIterator[Callable[[], tuple[HyprlandWatcher, Changes]]]:
+async def watch(folder: Path) -> AsyncIterator[Callable[..., tuple[HyprlandWatcher, Changes]]]:
     made: list[HyprlandWatcher] = []
 
-    def make() -> tuple[HyprlandWatcher, Changes]:
+    def make(stable_after: float = STABLE_S) -> tuple[HyprlandWatcher, Changes]:
         changes = Changes()
-        w = HyprlandWatcher(folder, PID, changes, debounce=0.02, backoff=(0.05, 0.1))
+        w = HyprlandWatcher(
+            folder, PID, changes, debounce=0.02, backoff=(0.05, 0.1), stable_after=stable_after
+        )
         w.start()
         made.append(w)
         return w, changes
@@ -130,6 +132,26 @@ async def test_reports_hidden_and_shown_as_our_window_leaves_and_returns(hypr, w
     hypr.clients = [client(1)]
     await hypr.emit("workspacev2>>1,1")
     await until(lambda: changes == [False, True])
+
+
+@pytest.mark.asyncio
+async def test_on_look_follows_each_successful_look_even_when_nothing_changed(hypr, folder: Path):
+    looks: list[bool] = []
+    changes = Changes()
+    w = HyprlandWatcher(
+        folder, PID, changes, debounce=0.02, on_look=lambda: looks.append(w.visible)
+    )
+    w.start()
+    try:
+        await until(lambda: looks == [True])
+        await hypr.emit("movewindowv2>>0x1,1,1")
+        await until(lambda: looks == [True, True])
+        assert changes == []
+        hypr.clients = [client(21)]
+        await hypr.emit("movewindowv2>>0x1,21,21")
+        await until(lambda: looks == [True, True, False])  # after the change is applied
+    finally:
+        await w.stop()
 
 
 @pytest.mark.asyncio
@@ -187,6 +209,27 @@ async def test_an_unexpected_reply_reads_as_visible(hypr, watch):
     hypr.monitors = None  # the stand-in answers "unknown request", like Hyprland
     await hypr.emit("monitorremovedv2>>1,OUT-1,desc")
     await until(lambda: changes == [False, True])
+
+
+@pytest.mark.asyncio
+async def test_workspaces_in_an_unknown_shape_read_as_visible_and_warn_once(
+    hypr, watch, caplog: pytest.LogCaptureFixture
+):
+    hypr.clients = [client(21)]
+    _, changes = watch(stable_after=0.02)
+    await until(lambda: changes == [False])
+    hypr.clients = [{**client(21), "workspace": {"handle": "x"}}]
+    with caplog.at_level(logging.DEBUG, logger="tidalviz.hyprland"):
+        await hypr.emit("openwindow>>0x2,4,class,title")
+        await until(lambda: changes == [False, True])
+        await asyncio.sleep(0.05)  # past `stable_after`: only a healthy look may warn again
+        for event in ("closewindow>>0x2", "openwindow>>0x3,4,class,title"):
+            looked = len(hypr.requests) + 2  # a look is two requests
+            await hypr.emit(event)
+            await until(lambda want=looked: len(hypr.requests) == want)
+            await asyncio.sleep(0.05)
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1 and "workspace" in warnings[0]
 
 
 @pytest.mark.asyncio

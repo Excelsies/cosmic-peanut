@@ -91,8 +91,12 @@ uv run --extra gtk tidalviz
 - **Float on top** is the compositor's job on Wayland, so that setting does nothing there; use your
   compositor's own float toggle (Hyprland's works as is).
 - **NVIDIA:** Tidalviz sets `__NV_DISABLE_EXPLICIT_SYNC=1` to avoid a WebKitGTK crash on Wayland;
-  set it to `0` yourself to opt out. With the proprietary driver, WebKit's web process can also
-  crash *after* the window closes and leave a core dump; the app itself exits normally.
+  set it to `0` yourself to opt out. It also sets
+  `ANGLE_FEATURE_OVERRIDES_ENABLED=disableNativeParallelCompile`, without which the driver freezes
+  the picture for 50–200 ms whenever a visualizer creates a WebGL context; plugins therefore don't
+  get `KHR_parallel_shader_compile`. Set that variable yourself (empty to opt out) and yours is
+  used unchanged. With the proprietary driver, WebKit's web process can also crash *after* the
+  window closes and leave a core dump; the app itself exits normally.
 - **CPU:** with a window open, the host uses ~30% of a core on the one measured setup (NVIDIA,
   Wayland), against ~14% on macOS. Almost all of it is inside GTK and the NVIDIA EGL libraries.
 - **Tested on** Arch Linux with Hyprland (Wayland) and an NVIDIA RTX 4090. Not yet tested: other

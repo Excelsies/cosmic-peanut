@@ -39,6 +39,7 @@ function fakeHost() {
     setSettings: vi.fn(),
     setVisible: vi.fn(),
     pointer: vi.fn(),
+    clickLanded: vi.fn(),
     shellStats: vi.fn(() => ({ count: 94, p50: 0.05, p99: 0.1, max: 0.2 })),
     dispose: vi.fn(),
     /** @param {import("./pluginHost.js").PluginEvent} e */
@@ -289,11 +290,84 @@ describe("app: plugin events", () => {
     expect(overlay.hidden).toBe(true);
   });
 
+  it("a new plugin's click request goes to the host", () => {
+    const { app, host, sent } = setup();
+    app.handle(hello());
+    host.emit({ kind: "unthrottle", key: "builtin/bars" });
+    expect(sent.filter((m) => m.type === "unthrottle")).toEqual([{ type: "unthrottle", key: "builtin/bars" }]);
+  });
+
+  it("focus moving into a plugin iframe tells the plugin host the click landed", () => {
+    const { app, root, host } = setup();
+    app.handle(hello());
+    const iframe = document.createElement("iframe");
+    iframe.tabIndex = -1;
+    /** @type {HTMLElement} */ (root.querySelector("#stage")).append(iframe);
+    window.dispatchEvent(new Event("blur")); // the user left for another window
+    vi.advanceTimersByTime(0);
+    expect(host.clickLanded).not.toHaveBeenCalled();
+    iframe.focus();
+    window.dispatchEvent(new Event("blur"));
+    vi.advanceTimersByTime(0);
+    expect(host.clickLanded).toHaveBeenCalledTimes(1);
+  });
+
+  // In a window that is not focused no `blur` follows a click into the plugin, so the shell has to look for itself.
+  /** @returns a setup whose plugin iframe holds the focus */
+  const focusInPlugin = () => {
+    const s = setup();
+    s.app.handle(hello());
+    const iframe = document.createElement("iframe");
+    iframe.tabIndex = -1;
+    /** @type {HTMLElement} */ (s.root.querySelector("#stage")).append(iframe);
+    iframe.focus();
+    expect(document.activeElement).toBe(iframe);
+    return { ...s, iframe };
+  };
+  const reading = { fps: 60, frameMsP50: 3, frameMsP99: 7, pluginMsP50: 1, renderScale: 1, dropped: 0 };
+
+  it("takes the focus back when a new plugin's click window has ended", () => {
+    const { host, iframe } = focusInPlugin();
+    const own = vi.spyOn(window, "focus");
+    host.emit({ kind: "clickEnded", key: "builtin/bars" });
+    expect(document.activeElement).not.toBe(iframe);
+    expect(own).toHaveBeenCalledTimes(1); // blur() alone leaves WebKit's keys in the frame
+    own.mockRestore();
+  });
+
+  it("takes the focus back on a perf report, which covers the click that comes later", () => {
+    const { host, iframe } = focusInPlugin();
+    host.emit({ kind: "perf", key: "builtin/bars", perf: reading, throttled: false, clickable: false });
+    expect(document.activeElement).not.toBe(iframe);
+    expect(host.clickLanded).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves a throttled plugin's iframe alone: the host is about to click it", () => {
+    const { host, iframe } = focusInPlugin();
+    host.emit({ kind: "perf", key: "builtin/bars", perf: reading, throttled: true, clickable: true });
+    expect(document.activeElement).toBe(iframe);
+    expect(host.clickLanded).not.toHaveBeenCalled();
+  });
+
+  it("never takes the focus from a shell control", () => {
+    const { app, root, host } = setup();
+    app.handle(hello());
+    const control = /** @type {HTMLElement} */ (root.querySelector("button, select, input"));
+    control.focus();
+    expect(document.activeElement).toBe(control);
+    const own = vi.spyOn(window, "focus");
+    host.emit({ kind: "clickEnded", key: "builtin/bars" });
+    host.emit({ kind: "perf", key: "builtin/bars", perf: reading, throttled: false, clickable: false });
+    expect(document.activeElement).toBe(control);
+    expect(own).not.toHaveBeenCalled();
+    own.mockRestore();
+  });
+
   it("perf goes to the host with shell time, and onsetSeen is forwarded", () => {
     const { app, host, last } = setup();
     app.handle(hello());
-    host.emit({ kind: "perf", key: "builtin/bars", perf: { fps: 20, frameMsP50: 3, frameMsP99: 7, pluginMsP50: 1, renderScale: 1, dropped: 0 }, throttled: true });
-    expect(last("perf")).toEqual({ type: "perf", key: "builtin/bars", fps: 20, frameMsP50: 3, frameMsP99: 7, pluginMsP50: 1, shellMs: 0.05, renderScale: 1, dropped: 0, throttled: true });
+    host.emit({ kind: "perf", key: "builtin/bars", perf: { fps: 20, frameMsP50: 3, frameMsP99: 7, pluginMsP50: 1, renderScale: 1, dropped: 0 }, throttled: true, clickable: false });
+    expect(last("perf")).toEqual({ type: "perf", key: "builtin/bars", fps: 20, frameMsP50: 3, frameMsP99: 7, pluginMsP50: 1, shellMs: 0.05, renderScale: 1, dropped: 0, throttled: true, clickable: false });
     host.emit({ kind: "onsetSeen", key: "builtin/bars", frameIndex: 42 });
     expect(last("onsetSeen")).toEqual({ type: "onsetSeen", frameIndex: 42 });
   });
