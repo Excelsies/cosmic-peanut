@@ -49,9 +49,12 @@ log = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = 1
 CLICK_INTERVAL_S = 2.0
+# Between clicks for new plugin iframes: under any two switches, over a burst of requests.
+EARLY_CLICK_INTERVAL_S = 0.1
 MAX_NOTICES = 20  # statuses kept for a shell that has not connected yet
 RECOVER_INTERVAL_S = 60.0  # a web view that keeps failing after a reload must not loop
 STATS_INTERVAL_S = 1.0
+MONITOR_READS_S = (0.0, 0.05, 0.15, 0.4)  # after a show or a move: the pause before each
 # System Settings → Privacy & Security → Screen & System Audio Recording (process taps).
 # Linux has no such permission (PipeWire capture is unrestricted), so there is nothing to open.
 PERMISSIONS_URL: str | None = (
@@ -175,10 +178,13 @@ class Host:
         )
         self._loop: asyncio.AbstractEventLoop | None = None
         self._last_click = -CLICK_INTERVAL_S
+        self._last_early_click = -EARLY_CLICK_INTERVAL_S
         self._last_recover = -RECOVER_INTERVAL_S
         self._throttled: bool | None = None
         self._refresh_hz = 0.0
         self._tasks: set[asyncio.Future[Any]] = set()
+        self._monitor_reads_left = 0
+        self._monitor_task: asyncio.Future[Any] | None = None
         self._notices: list[dict[str, Any]] = []  # sent to the next shell after its hello
         self._source_request = 0  # the latest setSource wins, whichever listing finishes first
         # Onset frames published (index, host time) — appended on the analysis thread; deque
@@ -220,7 +226,11 @@ class Host:
         if sys.platform == "linux" and self._watch_hyprland:
             from tidalviz.hyprland import watcher_from_env
 
-            self._hyprland = watcher_from_env(os.getpid(), self.set_window_visible)
+            self._hyprland = watcher_from_env(
+                os.getpid(),
+                self.set_window_visible,
+                on_look=self._read_monitor_soon,  # it may have moved
+            )
             if self._hyprland is not None:
                 self._hyprland.start()
 
@@ -293,11 +303,12 @@ class Host:
         self.settings.update({"active": key})
         return key
 
-    def _spawn(self, coro: Coroutine[Any, Any, Any]) -> None:
+    def _spawn(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Future[Any]:
         """Run a coroutine on the loop, keeping a reference until it finishes."""
         task = asyncio.ensure_future(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+        return task
 
     def _broadcast_threadsafe(self, msg: dict[str, Any]) -> None:
         loop = self._loop
@@ -386,6 +397,8 @@ class Host:
         if visible and self.pipeline is not None and self.servers.control.client_count:
             self.pipeline.resume()  # a fresh frame now, not at a silent stream's next keepalive
         self._spawn(self.servers.control.broadcast_json(self._window_visibility()))
+        if visible:
+            self._read_monitor_soon()
 
     def _window_visibility(self) -> dict[str, Any]:
         return {"type": "windowVisibility", "visible": self._window_visible}
@@ -430,7 +443,9 @@ class Host:
                 self.settings.set_params(msg["key"], msg["values"])
             case "perf":
                 self._log_rate(msg["key"], msg["fps"], msg["throttled"])
-                self._maybe_click(msg["throttled"])
+                self._maybe_click(msg["throttled"] and msg["clickable"])
+            case "unthrottle":
+                self._click_new_plugin()
             case "onsetSeen":
                 self._onset_seen(msg["frameIndex"])
             case "setSource":
@@ -467,12 +482,21 @@ class Host:
             self._throttled = throttled
             log.info("%s %s at %.0f fps", key, "throttled" if throttled else "running", fps)
 
-    def _maybe_click(self, throttled: bool) -> None:
+    def _maybe_click(self, wanted: bool) -> None:
         """Lift WebKit's 20 Hz throttle on a fresh plugin iframe with one native click. The
-        shell judges the throttle (active iframe only, against its fps cap)."""
+        shell judges the throttle (active iframe only, against its fps cap) and whether a
+        click would reach the iframe."""
         now = asyncio.get_running_loop().time()
-        if throttled and now - self._last_click >= CLICK_INTERVAL_S:
+        if wanted and now - self._last_click >= CLICK_INTERVAL_S:
             self._last_click = now
+            self.window.click_plugin()
+
+    def _click_new_plugin(self) -> None:
+        """The shell asks once per new iframe. Kept apart from `_maybe_click`'s limit, so
+        neither path can use up the other's click."""
+        now = asyncio.get_running_loop().time()
+        if now - self._last_early_click >= EARLY_CLICK_INTERVAL_S:
+            self._last_early_click = now
             self.window.click_plugin()
 
     def _window_action(self, action: str) -> None:
@@ -587,8 +611,27 @@ class Host:
                     self.bench.add(stats)
                 await self.servers.control.broadcast_json(stats)
 
+    def _read_monitor_soon(self) -> None:
+        """Just shown, or moved: don't wait for the stats tick. A reading answers with the one
+        before it, and GTK may learn of the move after Hyprland tells us, so read a few times.
+        One schedule at a time: asked again while it runs, it starts over."""
+        self._monitor_reads_left = len(MONITOR_READS_S)
+        if self._monitor_task is None or self._monitor_task.done():
+            self._monitor_task = self._spawn(self._follow_monitor())
+
+    async def _follow_monitor(self) -> None:
+        while self._monitor_reads_left:  # only _read_monitor_soon adds to it
+            await asyncio.sleep(MONITOR_READS_S[-self._monitor_reads_left])
+            self._monitor_reads_left -= 1
+            if self.servers.control.client_count:
+                await self._follow_refresh_rate()
+
     async def _follow_refresh_rate(self) -> None:
-        """The window may have moved to another monitor; the shell caps fps on a slow one."""
+        """The window may have moved to another monitor; the shell caps fps on a slow one.
+        Not while hidden: Hyprland parks a hidden window on whichever monitor has focus, and a
+        cap taken from there would outlast the return."""
+        if not self._window_visible:
+            return
         hz = self.window.refresh_hz()
         if hz != self._refresh_hz:
             self._refresh_hz = hz

@@ -76,7 +76,9 @@ _SCHEMAS: dict[str, dict[str, tuple[Check, bool]]] = {
             )
         },
         "throttled": (_bool, True),
+        "clickable": (_bool, True),
     },
+    "unthrottle": {"key": (_str, True)},
     "onsetSeen": {"frameIndex": (_count, True)},
     "install": {"url": (_str, True)},
     "installConfirm": {"id": (_str, True), "accept": (_bool, True)},
