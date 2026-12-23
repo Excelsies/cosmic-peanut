@@ -40,6 +40,23 @@ def monitor_refresh_hz(widget: Any) -> float:
     return monitor.get_refresh_rate() / 1000 if monitor is not None else 0.0
 
 
+TRANSPARENT_CSS = b"* { background-color: transparent; background-image: none; }"
+
+
+def force_transparent_background(widget: Any) -> None:
+    """Clear one widget's background above every stylesheet, the user's included.
+
+    pywebview clears it at application priority. A theme in ``~/.config/gtk-3.0/gtk.css`` loads
+    at user priority, which is higher, so one that colours ``.background`` left the window
+    opaque. A provider on a widget's own style context styles that widget only.
+    """
+    from gi.repository import Gtk  # type: ignore[import-not-found]
+
+    provider = Gtk.CssProvider()
+    provider.load_from_data(TRANSPARENT_CSS)
+    widget.get_style_context().add_provider(provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+
+
 def _on_main(fn: Any) -> None:
     from gi.repository import GLib  # type: ignore[import-not-found]
 
@@ -54,6 +71,20 @@ class GtkWindow(PyWebviewWindow):
     """`WindowControl` for a pywebview GTK window."""
 
     _refresh_hz = 0.0
+
+    def attach(self, win: Any, *, borderless: bool) -> None:
+        super().attach(win, borderless=borderless)
+        win.events.before_show += self._clear_backgrounds
+
+    def _clear_backgrounds(self) -> None:
+        """The window, its scrolled window and the web view each paint a background."""
+
+        def go() -> None:
+            webview = self._webview()
+            for widget in (self.win.native, webview.get_parent(), webview):
+                force_transparent_background(widget)
+
+        _on_main(go)
 
     def _webview(self) -> Any:
         from webview.platforms.gtk import BrowserView  # type: ignore[import-untyped]
