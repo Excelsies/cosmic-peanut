@@ -54,6 +54,7 @@ EARLY_CLICK_INTERVAL_S = 0.1
 MAX_NOTICES = 20  # statuses kept for a shell that has not connected yet
 RECOVER_INTERVAL_S = 60.0  # a web view that keeps failing after a reload must not loop
 STATS_INTERVAL_S = 1.0
+SCALE_WAIT_S = 0.25  # `hello` never waits longer for Hyprland (it answers in milliseconds)
 MONITOR_READS_S = (0.0, 0.05, 0.15, 0.4)  # after a show or a move: the pause before each
 # System Settings → Privacy & Security → Screen & System Audio Recording (process taps).
 # Linux has no such permission (PipeWire capture is unrestricted), so there is nothing to open.
@@ -182,6 +183,7 @@ class Host:
         self._last_recover = -RECOVER_INTERVAL_S
         self._throttled: bool | None = None
         self._refresh_hz = 0.0
+        self._scale = 0.0  # the window's monitor's true scale (Hyprland), 0 = unknown
         self._tasks: set[asyncio.Future[Any]] = set()
         self._monitor_reads_left = 0
         self._monitor_task: asyncio.Future[Any] | None = None
@@ -372,6 +374,7 @@ class Host:
             "active": s["active"],
             "dev": self.dev,
             "refreshHz": self._refresh_hz,
+            "scale": self._scale,
             **self.media.hello_fields(),
         }
 
@@ -382,6 +385,11 @@ class Host:
 
     async def _greet(self, client: TextSocket) -> None:
         apps = await asyncio.to_thread(audio_apps)
+        if self._hyprland is not None:  # the first plugin is created on hello: its size cap
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(SCALE_WAIT_S):
+                    await self._hyprland.read_scale()
+            self._scale = self._hyprland.scale
         await self.servers.control.send_json(client, self.hello(apps))
         await self.servers.control.send_json(client, self._window_visibility())
         notices, self._notices = self._notices, []
@@ -605,7 +613,7 @@ class Host:
             await asyncio.sleep(STATS_INTERVAL_S)
             if self.servers.control.client_count:
                 await self.media.tick()
-                await self._follow_refresh_rate()
+                await self._follow_display()
                 stats = self.stats()
                 if self.bench is not None:
                     self.bench.add(stats)
@@ -624,18 +632,26 @@ class Host:
             await asyncio.sleep(MONITOR_READS_S[-self._monitor_reads_left])
             self._monitor_reads_left -= 1
             if self.servers.control.client_count:
-                await self._follow_refresh_rate()
+                await self._follow_display()
 
-    async def _follow_refresh_rate(self) -> None:
-        """The window may have moved to another monitor; the shell caps fps on a slow one.
-        Not while hidden: Hyprland parks a hidden window on whichever monitor has focus, and a
-        cap taken from there would outlast the return."""
+    async def _follow_display(self) -> None:
+        """The window may have moved to another monitor: the shell caps fps on a slow one and
+        the canvas size on a fractionally scaled one. Not while hidden: Hyprland parks a hidden
+        window on whichever monitor has focus, and a cap taken from there would outlast the
+        return."""
         if not self._window_visible:
             return
         hz = self.window.refresh_hz()
-        if hz != self._refresh_hz:
-            self._refresh_hz = hz
-            await self.servers.control.broadcast_json({"type": "display", "refreshHz": hz})
+        scale = self._scale
+        if self._hyprland is not None:
+            if hz != self._refresh_hz:  # moved, maybe without an event (a drag)
+                await self._hyprland.read_scale()
+            scale = self._hyprland.scale
+        if (hz, scale) != (self._refresh_hz, self._scale):
+            self._refresh_hz, self._scale = hz, scale
+            await self.servers.control.broadcast_json(
+                {"type": "display", "refreshHz": hz, "scale": scale}
+            )
 
     # --- installs (blocking registry work runs in a thread) --------------------------------
 

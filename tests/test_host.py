@@ -1,6 +1,7 @@
 """The host core: control messages, persistence, frames, window actions (no GUI)."""
 
 import asyncio
+import contextlib
 import json
 import os
 import shutil
@@ -15,6 +16,7 @@ import aiohttp
 import pytest
 import pytest_asyncio
 
+from tests.test_hyprland import MONITORS
 from tests.test_hyprland import client as hyprland_client
 from tests.test_hyprland_watcher import FakeHyprland
 from tidalviz.host import Host
@@ -1225,3 +1227,102 @@ async def test_stop_flushes_settings_even_when_an_earlier_step_raises(
     assert json.loads((root / "settings.json").read_text())["quality"] == "battery"
     monkeypatch.undo()
     await h.stop()  # the failed stop left the rest running; shut it down for real
+
+
+# --- the monitor's true scale (Hyprland) --------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_without_hyprland_the_monitor_scale_is_unknown(host: Host, http):
+    shell = await connect(host, http)
+    assert (await shell.next_json("hello"))["scale"] == 0
+    assert (await shell.next_json("display", timeout=2.5))["scale"] == 0
+
+
+@contextlib.asynccontextmanager
+async def scaled_hyprland(
+    monkeypatch: pytest.MonkeyPatch, folder_type: type[FakeHyprland] = FakeHyprland
+) -> AsyncIterator[FakeHyprland]:
+    """A Hyprland with this process's window on a monitor at scale 1; `OUT-1` is at 1.5."""
+    runtime = Path(tempfile.mkdtemp(prefix="xdg"))  # short: AF_UNIX paths are limited
+    hypr = folder_type(runtime / "hypr" / "sig")
+    hypr.folder.mkdir(parents=True)
+    hypr.clients = [hyprland_client(1, pid=os.getpid())]
+    hypr.monitors = [{**MONITORS[0], "scale": 1.0}, {**MONITORS[1], "scale": 1.5}]
+    await hypr.start()
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    monkeypatch.setenv("HYPRLAND_INSTANCE_SIGNATURE", "sig")
+    monkeypatch.delenv("TIDALVIZ_HYPRLAND_VISIBILITY", raising=False)
+    try:
+        yield hypr
+    finally:
+        await hypr.close()
+        shutil.rmtree(runtime, ignore_errors=True)
+
+
+ON_SECOND = {"monitor": 1, "pid": os.getpid()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="Hyprland is Linux-only")
+async def test_hello_asks_hyprland_for_the_scale_rather_than_wait_for_a_look(
+    tmp_path: Path, window: FakeWindow, http, monkeypatch: pytest.MonkeyPatch
+):
+    """The window is mapped by the time the shell connects, and the first plugin is created on
+    `hello`: a cap that came later would resize it."""
+    async with scaled_hyprland(monkeypatch) as hypr:
+        hypr.clients = []  # the watcher's first look: no window yet
+        h = await started_host(tmp_path, window, watch_hyprland=True)
+        try:
+            async with asyncio.timeout(2):
+                while len(hypr.requests) < 2:
+                    await asyncio.sleep(0.01)
+            hypr.clients = [hyprland_client(4, **ON_SECOND)]
+            shell = await connect(h, http)
+            assert (await shell.next_json("hello"))["scale"] == 1.5
+        finally:
+            await h.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="Hyprland is Linux-only")
+async def test_a_move_to_a_monitor_with_another_scale_is_told_to_the_shell(
+    tmp_path: Path, http, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("tidalviz.host.STATS_INTERVAL_S", 30.0)
+    async with scaled_hyprland(monkeypatch) as hypr:
+        h = await started_host(tmp_path, LateReadWindow(60.0), watch_hyprland=True)
+        try:
+            shell = await connect(h, http)
+            assert (await shell.next_json("hello"))["scale"] == 1.0
+            await asyncio.sleep(0.8)  # the first looks' readings are over
+            hypr.clients = [hyprland_client(4, **ON_SECOND)]
+            await hypr.emit("movewindowv2>>0x1,4,4")
+            async with asyncio.timeout(1.0):
+                while (await shell.next_json("display"))["scale"] != 1.5:
+                    pass
+        finally:
+            await h.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="Hyprland is Linux-only")
+async def test_a_new_refresh_rate_asks_for_the_scale_again(
+    tmp_path: Path, window: FakeWindow, http, monkeypatch: pytest.MonkeyPatch
+):
+    """A window dragged to another monitor may post no Hyprland event; the stats tick sees the
+    new monitor's refresh rate."""
+    monkeypatch.setattr("tidalviz.host.STATS_INTERVAL_S", 0.05)
+    async with scaled_hyprland(monkeypatch) as hypr:
+        h = await started_host(tmp_path, window, watch_hyprland=True)
+        try:
+            shell = await connect(h, http)
+            await shell.next_json("hello")
+            await asyncio.sleep(0.2)  # ticks at 60 Hz
+            hypr.clients = [hyprland_client(4, **ON_SECOND)]  # no event
+            window.hz = 30.0
+            async with asyncio.timeout(2.0):
+                while (await shell.next_json("display"))["scale"] != 1.5:
+                    pass
+        finally:
+            await h.stop()

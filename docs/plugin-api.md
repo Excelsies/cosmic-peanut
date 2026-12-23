@@ -129,7 +129,7 @@ own rAF loop and don't resize the canvas.
 | `ctx2d` / `gl` / `gpu` / `three` | The one matching your `renderer`; others are `null` |
 | `params` | Live parameter values |
 | `assets` | `url(path)`, `text`, `json`, `image` (→ `ImageBitmap`), `arrayBuffer`; paths are repo-relative. `..` segments, leading `/`, backslashes and URL schemes are rejected |
-| `size` | `{ width, height, cssWidth, cssHeight, dpr }`; `width`/`height` are drawing-buffer pixels |
+| `size` | `{ width, height, cssWidth, cssHeight, dpr }`; `width`/`height` are drawing-buffer pixels. `dpr` can be fractional and lower than `window.devicePixelRatio` (quality mode, or a monitor scaled by 1.5): size buffers and line widths from `size` |
 | `renderScale` | 0.5–1, lowered automatically in Auto quality when frames run over budget |
 | `quality` | `auto`, `high`, `balanced`, `battery` |
 | `reduceFlashing` | Live; when true, at most 3 full-screen brightness changes per second |

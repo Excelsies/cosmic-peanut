@@ -100,7 +100,7 @@ describe("parseHostMessage: queue", () => {
 
 const hello = (o = {}) => ({
   type: "hello", version: 1, pluginOrigin: "http://127.0.0.1:2", visualizers: [], repos: [], settings: {},
-  sources: [{ id: "player", name: "Files" }], activeSource: "player", active: null, dev: false, refreshHz: 0, ...o,
+  sources: [{ id: "player", name: "Files" }], activeSource: "player", active: null, dev: false, refreshHz: 0, scale: 0, ...o,
 });
 
 describe("parseHostMessage: hello and sources carry the player state", () => {

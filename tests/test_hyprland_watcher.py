@@ -324,3 +324,52 @@ def test_from_env_only_under_hyprland_and_not_when_opted_out():
     assert w is not None and w.socket_dir == Path("/run/user/7/hypr/abc_1_2")
     assert watcher_from_env(PID, Changes(), {"XDG_RUNTIME_DIR": "/run/user/7"}) is None
     assert watcher_from_env(PID, Changes(), {**sig, "TIDALVIZ_HYPRLAND_VISIBILITY": "0"}) is None
+
+
+# --- the monitor's true scale -------------------------------------------------------------------
+
+SCALED = [{**MONITORS[0], "scale": 1.0}, {**MONITORS[1], "scale": 1.5}]
+
+
+@pytest.mark.asyncio
+async def test_each_look_keeps_the_scale_of_the_monitor_showing_our_window(hypr, watch):
+    hypr.monitors = SCALED
+    w, _ = watch()
+    await until(lambda: w.scale == 1.0)
+    hypr.clients = [client(4, monitor=1)]
+    await hypr.emit("movewindowv2>>0x1,4,4")
+    await until(lambda: w.scale == 1.5)
+    hypr.clients = [client(21, monitor=0)]  # hidden: parked on the focused monitor
+    await hypr.emit("movewindowv2>>0x1,21,21")
+    await until(lambda: not w.visible)
+    assert w.scale == 1.5
+
+
+@pytest.mark.asyncio
+async def test_a_window_never_yet_on_screen_takes_the_scale_where_it_is_parked(hypr, watch):
+    hypr.monitors = SCALED
+    hypr.clients = [client(21, monitor=1)]
+    w, _ = watch()
+    await until(lambda: w.scale == 1.5)
+
+
+@pytest.mark.asyncio
+async def test_a_config_reload_is_looked_at(hypr, watch):
+    """A scale changed in Hyprland's config while we run."""
+    hypr.monitors = SCALED
+    w, _ = watch()
+    await until(lambda: w.scale == 1.0)
+    hypr.monitors = [{**SCALED[0], "scale": 1.25}, SCALED[1]]
+    await hypr.emit("configreloaded>>")
+    await until(lambda: w.scale == 1.25)
+
+
+@pytest.mark.asyncio
+async def test_read_scale_asks_now_and_keeps_the_last_one_when_it_cannot(hypr, folder: Path):
+    hypr.monitors = SCALED
+    w = HyprlandWatcher(folder, PID, Changes())  # not started: nothing has looked yet
+    assert w.scale == 0
+    assert await w.read_scale() == 1.0
+    hypr.monitors = None  # "unknown request"
+    assert await w.read_scale() == 1.0
+    assert w.scale == 1.0

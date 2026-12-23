@@ -9,6 +9,16 @@ describe("qualityProfile", () => {
     expect(qualityProfile("battery")).toEqual({ maxDpr: 1, fpsCap: 30, renderScaleMax: 1 });
   });
 
+  it("caps the DPR at the monitor's true scale, except in High (0 = unknown)", () => {
+    const caps = (/** @type {number} */ scale) =>
+      /** @type {const} */ (["auto", "high", "balanced", "battery"]).map((q) => qualityProfile(q, 60, scale).maxDpr);
+    expect(caps(0)).toEqual([0, 0, 1.5, 1]);
+    expect(caps(1.5)).toEqual([1.5, 0, 1.5, 1]);
+    expect(caps(1.25)).toEqual([1.25, 0, 1.25, 1]);
+    expect(caps(2)).toEqual([2, 0, 1.5, 1]);
+    expect(caps(1)).toEqual([1, 0, 1, 1]);
+  });
+
   it("caps fps at a display's refresh rate under 55 Hz (0 = unknown)", () => {
     expect(qualityProfile("high", 30).fpsCap).toBe(30);
     expect(qualityProfile("auto", 29.97).fpsCap).toBe(29.97);

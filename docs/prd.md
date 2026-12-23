@@ -327,7 +327,7 @@ Performance is a release gate, not a polish item: every target below has an auto
 
 ### Adaptive quality
 
-The user picks a quality mode: Auto (default), High, Balanced or Battery. High renders at native DPR and matches the display's refresh rate where WebKit allows it; Balanced caps DPR at 1.5; Battery caps DPR at 1.0 and frame rate at 30 fps. In Auto, if frame time stays over budget for 2 s, the SDK lowers render scale in 10% steps, down to 50%, and raises it again after 10 s of headroom. Plugins can read the current scale but don't have to handle it.
+The user picks a quality mode: Auto (default), High, Balanced or Battery. High renders at native DPR and matches the display's refresh rate where WebKit allows it. On a fractionally scaled monitor whose true scale the host knows (Linux under Hyprland), the other modes draw at most at that scale, so no more pixels than the panel has, while High keeps the toolkit's rounded-up DPR (supersampled). Balanced caps DPR at 1.5; Battery caps DPR at 1.0 and frame rate at 30 fps. In Auto, if frame time stays over budget for 2 s, the SDK lowers render scale in 10% steps, down to 50%, and raises it again after 10 s of headroom. Plugins can read the current scale but don't have to handle it.
 
 ### Instrumentation
 

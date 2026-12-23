@@ -7,7 +7,9 @@ import json
 from pathlib import Path
 from typing import Any
 
-from tidalviz.hyprland import unreadable_reply, window_visible
+import pytest
+
+from tidalviz.hyprland import unreadable_reply, window_scale, window_visible
 
 PID = 4242
 CAPTURE = json.loads(
@@ -146,3 +148,55 @@ def test_nothing_is_unreadable_about_normal_replies_or_windows_not_on_a_workspac
     assert unreadable_reply([client(1, pid=PID + 1)], MONITORS, PID) is None  # not mapped yet
     assert unreadable_reply([client57("", mapped=False)], [monitor57("1")], PID) is None
     assert unreadable_reply([client(21)], [], PID) is None
+
+
+# --- the monitor's true scale (GTK 3 only knows integers) -------------------------------------
+
+SCALED = [{**monitor(0, active=1), "scale": 1.0}, {**monitor(1, active=4), "scale": 1.5}]
+
+
+def test_the_scale_is_that_of_the_monitor_showing_our_window():
+    assert window_scale([client(1, monitor=0)], SCALED, PID) == 1.0
+    assert window_scale([client(4, monitor=1)], SCALED, PID) == 1.5
+    assert window_scale([client(4, monitor=1), client(1, pid=1)], SCALED, PID) == 1.5
+
+
+def test_with_windows_on_several_monitors_the_largest_scale_wins():
+    """A file dialog on the other monitor must not soften the main window."""
+    assert window_scale([client(1, monitor=0), client(4, monitor=1)], SCALED, PID) == 1.5
+
+
+def test_a_hidden_window_has_no_scale_unless_asked_where_it_is_parked():
+    parked = [client(21, monitor=1)]
+    assert window_scale(parked, SCALED, PID) == 0
+    assert window_scale(parked, SCALED, PID, hidden_too=True) == 1.5
+
+
+@pytest.mark.parametrize(
+    ("reported", "true"), [(1.33, 4 / 3), (1.67, 5 / 3), (1.25, 1.25), (1.07, 16 / 15), (2, 2)]
+)
+def test_the_two_decimal_reply_is_snapped_back_to_the_wayland_120th(reported: float, true: float):
+    """2880 logical pixels at "1.33" would be 3830, not the panel's 3840."""
+    monitors = [{**monitor(0, active=1), "scale": reported}]
+    assert window_scale([client(1)], monitors, PID) == pytest.approx(true, abs=1e-12)
+
+
+@pytest.mark.parametrize("scale", [None, "1.5", True, 0, -1, float("nan"), float("inf"), 1e9])
+def test_an_unusable_scale_is_unknown(scale: object):
+    assert window_scale([client(1)], [{**monitor(0, active=1), "scale": scale}], PID) == 0
+
+
+@pytest.mark.parametrize(
+    ("clients", "monitors"),
+    [
+        (None, SCALED),
+        ([client(1)], None),
+        ([], SCALED),
+        ([client(1)], []),
+        (["junk", client(1, monitor=7)], SCALED),  # no such monitor
+        ([client(1, monitor=[0])], SCALED),
+        ([client(1)], [monitor(0, active=1)]),  # no scale field
+    ],
+)
+def test_replies_in_an_unexpected_shape_give_no_scale(clients: object, monitors: object):
+    assert window_scale(clients, monitors, PID, hidden_too=True) == 0

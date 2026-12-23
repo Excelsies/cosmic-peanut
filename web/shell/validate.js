@@ -29,7 +29,7 @@
  *
  * @typedef {{ type: "hello"; version: number; pluginOrigin: string; visualizers: VizInfo[]; repos: RepoInfo[];
  *     settings: Settings; sources: SourceInfo[]; activeSource: string | null; active: string | null; dev: boolean;
- *     refreshHz: number; transport: boolean; nowPlaying: NowPlaying | null; queue: Queue | null }
+ *     refreshHz: number; scale: number; transport: boolean; nowPlaying: NowPlaying | null; queue: Queue | null }
  *   | { type: "visualizers"; visualizers: VizInfo[]; repos: RepoInfo[] }
  *   | { type: "reload"; key: string }
  *   | { type: "manifestError"; repo: string; errors: { path: string; message: string }[] }
@@ -43,7 +43,7 @@
  *   | { type: "installResult"; id: string; ok: boolean; error?: string }
  *   | { type: "updates"; repos: { repo: string; commit: string; message: string }[] }
  *   | { type: "disabled"; key: string; reason: string }
- *   | { type: "display"; refreshHz: number }
+ *   | { type: "display"; refreshHz: number; scale: number }
  *   | { type: "windowVisibility"; visible: boolean }} HostMessage
  *
  * @typedef {{ fps: number; frameMsP50: number; frameMsP99: number; pluginMsP50: number;
@@ -242,6 +242,9 @@ export function parseSettings(v) {
   return out;
 }
 
+/** A monitor's scale, 0 = unknown. @param {unknown} v */
+const parseScale = (v) => (isNum(v) && v > 0 ? v : 0);
+
 /** @param {string} text @returns {HostMessage | null} */
 export function parseHostMessage(text) {
   /** @type {unknown} */
@@ -270,6 +273,7 @@ export function parseHostMessage(text) {
         active: isStr(m.active) ? m.active : null,
         dev: m.dev === true,
         refreshHz: isNum(m.refreshHz) && m.refreshHz >= 0 ? m.refreshHz : 0,
+        scale: parseScale(m.scale),
         transport: m.transport === true,
         nowPlaying: parseNowPlaying(m.nowPlaying),
         queue: parseQueue(m.queue),
@@ -348,7 +352,7 @@ export function parseHostMessage(text) {
     case "disabled":
       return isStr(m.key) && isStr(m.reason) ? { type: "disabled", key: m.key, reason: m.reason } : null;
     case "display":
-      return isNum(m.refreshHz) && m.refreshHz >= 0 ? { type: "display", refreshHz: m.refreshHz } : null;
+      return isNum(m.refreshHz) && m.refreshHz >= 0 ? { type: "display", refreshHz: m.refreshHz, scale: parseScale(m.scale) } : null;
     case "windowVisibility":
       return isBool(m.visible) ? { type: "windowVisibility", visible: m.visible } : null;
     default:

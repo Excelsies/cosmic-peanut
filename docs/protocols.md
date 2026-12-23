@@ -215,7 +215,7 @@ Host → shell:
 
 | type | Fields |
 | --- | --- |
-| `hello` | `version: 1`, `pluginOrigin`, `visualizers: VizInfo[]`, `repos: RepoInfo[]`, `settings`, `sources: SourceInfo[]`, `activeSource`, `active: key \| null`, `dev: bool`, `refreshHz` (the window's monitor; 0 = unknown, e.g. macOS), `transport: bool` (the active source implements the transport capability), `nowPlaying: NowPlaying \| null`, `queue: Queue \| null` (`Queue = { entries: QueueEntry[] }`, `QueueEntry = { title, artist, album, duration: number \| null, playable: bool }`, as in the `queue` message; the state a reloaded shell needs: the fields of the `nowPlaying` / `queue` messages below, without `type`; `null` when the source has no transport / no queue) |
+| `hello` | `version: 1`, `pluginOrigin`, `visualizers: VizInfo[]`, `repos: RepoInfo[]`, `settings`, `sources: SourceInfo[]`, `activeSource`, `active: key \| null`, `dev: bool`, `refreshHz` (the window's monitor; 0 = unknown, e.g. macOS), `scale` (that monitor's true scale, e.g. 1.5 where GTK 3 reports a `devicePixelRatio` of 2; read from Hyprland's `j/monitors` just before `hello`, snapped to 120ths; 0 = unknown: macOS, other desktops, Hyprland unreadable or `TIDALVIZ_HYPRLAND_VISIBILITY=0`), `transport: bool` (the active source implements the transport capability), `nowPlaying: NowPlaying \| null`, `queue: Queue \| null` (`Queue = { entries: QueueEntry[] }`, `QueueEntry = { title, artist, album, duration: number \| null, playable: bool }`, as in the `queue` message; the state a reloaded shell needs: the fields of the `nowPlaying` / `queue` messages below, without `type`; `null` when the source has no transport / no queue) |
 | `visualizers` | `visualizers: VizInfo[]`, `repos: RepoInfo[]` (registry changed) |
 | `reload` | `key` — dev folder changed; hot-reload if active |
 | `manifestError` | `repo`, `errors: {path, message}[]` |
@@ -229,7 +229,7 @@ Host → shell:
 | `installResult` | `id`, `ok`, `error?` |
 | `updates` | `repos: {repo, commit, message}[]` |
 | `disabled` | `key`, `reason` — hung/crashed plugin was disabled |
-| `display` | `refreshHz` — the window's monitor refresh rate changed. Polled 1/s while a shell is connected, and read again at once when the window is shown or (Hyprland) may have moved. Not read while the window is hidden: the last rate stands |
+| `display` | `refreshHz`, `scale` (as in `hello`) — the window's monitor refresh rate or true scale changed. Polled 1/s while a shell is connected, and read again at once when the window is shown or (Hyprland) may have moved. Hyprland is asked for the scale after its events (moves, `configreloaded`) and when the refresh rate changes. Not read while the window is hidden: the last values stand |
 | `windowVisibility` | `visible: bool` — whether the window is on screen as far as the host can tell; sent after every `hello` and on every change. Only Hyprland (Linux) is watched (`tidalviz.hyprland`: socket2 events, then `j/clients` + `j/monitors`): hidden means no window of the host process is mapped on a monitor's active or open special workspace, and none is pinned, with no screencast seen running (only casts whose start the watcher saw while connected; Hyprland re-sends a session's start after every 500 ms pause in its frames). Everywhere else, and whenever Hyprland can't be read, it stays `true` (fail open; `TIDALVIZ_HYPRLAND_VISIBILITY=0` turns the watcher off). While `false` the host sends no frames. The shell treats the window as visible only when this and `document.visibilityState` both say so; either one hiding it pauses plugins (§5 `visibility`), the ready timeout and auto-cycle, and sends `visibility` |
 
 `VizInfo = { key, repo, id, name, description, author, renderer, thumbnailUrl|null, params:
@@ -280,7 +280,7 @@ Shell → SDK (port):
 
 | Message | Notes |
 | --- | --- |
-| `{type:"tidalviz:init", params, quality, renderScaleMax, maxDpr, fpsCap, reduceFlashing, visible}` | Via `window.postMessage` with the port. `maxDpr`: auto/high = 0 (native), balanced 1.5, battery 1 (the SDK applies min(live `devicePixelRatio`, `maxDpr`) and re-sizes when the DPR changes); `fpsCap`: 0 = uncapped, battery = 30, and at most `refreshHz` when the monitor runs under 55 Hz (WebKitGTK paces rAF from a 60 Hz timer); `renderScaleMax`: 1 |
+| `{type:"tidalviz:init", params, quality, renderScaleMax, maxDpr, fpsCap, reduceFlashing, visible}` | Via `window.postMessage` with the port. `maxDpr`: 0 = native. auto = the monitor's `scale` (0 when unknown); high = 0; balanced 1.5 and battery 1, or the `scale` if lower (the SDK applies min(live `devicePixelRatio`, `maxDpr`) and re-sizes when the DPR changes); `fpsCap`: 0 = uncapped, battery = 30, and at most `refreshHz` when the monitor runs under 55 Hz (WebKitGTK paces rAF from a 60 Hz timer); `renderScaleMax`: 1 |
 | `ArrayBuffer` | A binary v1 frame, **transferred** (the shell keeps no reference). During a crossfade every other iframe that still draws gets a copy |
 | `{type:"params", changed}` | |
 | `{type:"settings", quality?, maxDpr?, fpsCap?, reduceFlashing?}` | |

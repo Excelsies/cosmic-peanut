@@ -333,6 +333,50 @@ describe("runtime sizing and quality", () => {
     expect([h.canvas.width, h.canvas.height]).toEqual([800, 600]);
   });
 
+  it.each([
+    [1.5, 2560, 1440, 3840, 2160],
+    [5 / 3, 2304, 1296, 3840, 2160],
+    [4 / 3, 2880, 1620, 3840, 2160],
+    [1.5, 1281, 721, 1922, 1082],
+  ])("sizes a whole-pixel canvas at a fractional cap %f of %i×%i", async (maxDpr, cssW, cssH, width, height) => {
+    const h = harness({ init: { maxDpr }, dpr: 2 });
+    h.rt.setCssSize(cssW, cssH);
+    await h.rt.start();
+    expect([h.canvas.width, h.canvas.height]).toEqual([width, height]);
+  });
+
+  it.each(["cap first", "dpr first"])("resizes once on a move between monitors, %s", async (order) => {
+    const plugin = { frame: vi.fn(), resize: vi.fn() };
+    for (const [from, to] of [[{ dpr: 2, cap: 1.5 }, { dpr: 1, cap: 1 }], [{ dpr: 1, cap: 1 }, { dpr: 2, cap: 1.5 }]]) {
+      plugin.resize.mockClear();
+      const o = { plugin, dpr: from.dpr, init: { maxDpr: from.cap } };
+      const h = harness(o);
+      await h.rt.start();
+      const steps = [
+        () => h.rt.handleMessage({ type: "settings", maxDpr: to.cap }),
+        () => { o.dpr = to.dpr; h.rt.dprChanged(); },
+      ];
+      if (order === "dpr first") steps.reverse();
+      for (const step of steps) step();
+      expect(plugin.resize).toHaveBeenCalledTimes(1);
+      expect(h.canvas.width).toBe(800 * to.cap);
+    }
+  });
+
+  it("applies a cap that arrives while the plugin is still being created", async () => {
+    const plugin = { frame: vi.fn(), resize: vi.fn() };
+    /** @type {() => void} */
+    let finish = () => {};
+    const h = harness({ dpr: 2, create: () => new Promise((r) => (finish = () => r(plugin))) });
+    const started = h.rt.start();
+    await vi.waitFor(() => expect(h.create).toHaveBeenCalled());
+    h.rt.handleMessage({ type: "settings", maxDpr: 1.5 });
+    finish();
+    await started;
+    expect([h.canvas.width, h.canvas.height]).toEqual([1200, 900]);
+    expect(plugin.resize).toHaveBeenCalledTimes(1);
+  });
+
   it("re-sizes when the device pixel ratio changes (window moved to another monitor)", async () => {
     const plugin = { frame: vi.fn(), resize: vi.fn() };
     const o = { plugin, dpr: 1 };
