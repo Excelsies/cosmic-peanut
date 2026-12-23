@@ -6,6 +6,7 @@ GUI-free so it can be tested with a real WebSocket client; the window is injecte
 
 import asyncio
 import contextlib
+import enum
 import logging
 import os
 import struct
@@ -27,6 +28,7 @@ from tidalviz.capture import (
     SyntheticSource,
     app_source,
     list_audio_apps,
+    load_player,
     player_available,
     player_source,
     system_source,
@@ -117,6 +119,16 @@ def audio_apps() -> list[AudioApp]:
         return []
 
 
+PLAYER_NO_START = "The file player could not start: GStreamer would not load"
+
+
+class SourceSwitch(enum.Enum):
+    SWITCHED = "switched"
+    NO_ENGINE = "no-engine"  # the player's GStreamer engine would not load
+    REFUSED = "refused"  # the source could not be made
+    SUPERSEDED = "superseded"  # a newer choice or the shutdown took over: not an error
+
+
 class Host:
     def __init__(
         self,
@@ -191,8 +203,11 @@ class Host:
 
     async def start(self) -> None:
         self._loop = asyncio.get_running_loop()
+        self.settings.enable_background_writes()  # no fsync on the loop; `stop` flushes
         await self.servers.start()
-        await asyncio.to_thread(player_available)  # imports GStreamer once, off the loop
+        if self._active_source == "player" and player_available():
+            with contextlib.suppress(ValueError):  # `_initial_source` falls back with a notice
+                await asyncio.to_thread(load_player)  # imports GStreamer, off the loop
         self.pipeline = AudioPipeline(self._initial_source(), self._publish)
         self.media.bind(self.pipeline.source)
         self.pipeline.pause()  # resumed when a shell connects
@@ -231,6 +246,12 @@ class Host:
 
     async def stop(self) -> None:
         self._closing = True  # nothing may create a source on a pipeline that is stopping
+        try:
+            await self._stop_parts()
+        finally:
+            await asyncio.to_thread(self.settings.close)  # flush even if a step above raised
+
+    async def _stop_parts(self) -> None:
         if self._hyprland is not None:
             await self._hyprland.stop()
         if self._stats_task is not None:
@@ -476,21 +497,47 @@ class Host:
             }
         )
 
-    async def _set_source(self, source_id: str, *, persist: bool = True) -> bool:
-        """Switch the active source (True when it was). Only the user's own choice in the shell
-        is saved (``persist``); a switch made for files handed to the host is for this run only."""
+    async def _set_source(
+        self, source_id: str, *, persist: bool = True, report: bool = True
+    ) -> SourceSwitch:
+        """Switch the active source. Only the user's own choice in the shell is saved
+        (``persist``); a switch made for files handed to the host is for this run only.
+
+        A refusal is reported to the shell here with one fixed status, unless ``report`` is False
+        (the caller words it). SUPERSEDED means a newer choice (or the shutdown) took over before
+        this one finished: never reported, since it is not an error."""
         self._source_request += 1
         request = self._source_request
         apps = await asyncio.to_thread(audio_apps)  # one listing for the source and the broadcast
         if request != self._source_request or self._closing:
-            return False
+            return SourceSwitch.SUPERSEDED
+        if source_id == "player" and player_available():
+            try:
+                await asyncio.to_thread(load_player)  # first use: imports GStreamer, off the loop
+            except ValueError as e:
+                # Never forward library text to the shell (docs/protocols.md §4 `status`).
+                log.warning("the file player could not start: %s", e)
+                if request != self._source_request or self._closing:
+                    return SourceSwitch.SUPERSEDED
+                if report:
+                    await self._send_media(
+                        {"type": "status", "level": "error", "text": PLAYER_NO_START}
+                    )
+                return SourceSwitch.NO_ENGINE
+            if request != self._source_request or self._closing:
+                return SourceSwitch.SUPERSEDED
         try:
             source = make_source(source_id, apps, root=self._root)
         except ValueError:
-            await self.servers.control.broadcast_json(
-                {"type": "status", "level": "error", "text": f"Unknown audio source: {source_id}"}
-            )
-            return False
+            if report:
+                await self.servers.control.broadcast_json(
+                    {
+                        "type": "status",
+                        "level": "error",
+                        "text": f"Unknown audio source: {source_id}",
+                    }
+                )
+            return SourceSwitch.REFUSED
         if self.pipeline is not None:
             self.pipeline.switch_source(source)
         self.media.bind(source)
@@ -506,7 +553,7 @@ class Host:
             }
         )
         await self.media.announce()
-        return True
+        return SourceSwitch.SWITCHED
 
     def _onset_seen(self, index: int) -> None:
         now = time.monotonic()
@@ -578,9 +625,16 @@ class Host:
                 return
             if await self.media.open_files(paths, replace=True):
                 return
-            if not await self._set_source("player", persist=False):
-                if not self._closing:  # superseded by the user's own choice, or refused
-                    await self._send_media(failed)
+            switch = await self._set_source("player", persist=False, report=False)
+            if switch is SourceSwitch.SUPERSEDED:
+                return  # a newer choice took over: not an error, nothing to say
+            if switch is SourceSwitch.NO_ENGINE:
+                await self._send_media(
+                    {"type": "status", "level": "error", "text": PLAYER_NO_START}
+                )
+                return
+            if switch is SourceSwitch.REFUSED:
+                await self._send_media(failed)
                 return
             if self._closing:
                 return

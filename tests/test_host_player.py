@@ -136,6 +136,7 @@ def fake(monkeypatch: pytest.MonkeyPatch) -> list[FakeTransportSource]:
 
     monkeypatch.setattr(host_module, "player_source", make)
     monkeypatch.setattr(host_module, "player_available", lambda: True)
+    monkeypatch.setattr(host_module, "load_player", lambda: None)  # the fake needs no engine
     return made
 
 
@@ -262,6 +263,152 @@ async def test_a_saved_player_source_without_its_engine_falls_back_to_system_aud
     try:
         hello = await (await connect(h, http)).next_json("hello")
         assert hello["activeSource"] == "system" and hello["transport"] is False
+    finally:
+        await h.stop()
+
+
+ENGINE_REASON = "ImportError: libgstreamer-1.0.so.0 missing at /usr/lib/x86_64-linux-gnu"
+ENGINE_STATUS = "The file player could not start: GStreamer would not load"
+
+
+@pytest.mark.asyncio
+async def test_a_player_whose_engine_will_not_load_is_refused_with_a_fixed_text_and_no_leak(
+    started, monkeypatch: pytest.MonkeyPatch, http, caplog: pytest.LogCaptureFixture
+):
+    from tidalviz import host as host_module
+
+    def refuse() -> None:
+        raise ValueError(f"the file player needs GStreamer ({ENGINE_REASON})")
+
+    monkeypatch.setattr(host_module, "load_player", refuse)
+    host, _ = await started("synthetic:demo")
+    shell = await connect(host, http)
+    await shell.next_json("hello")
+    with caplog.at_level("WARNING", logger="tidalviz.host"):
+        await shell.send({"type": "setSource", "id": "player"})
+        status = await shell.next_json("status")
+    assert status["level"] == "error" and status["text"] == ENGINE_STATUS
+    assert "libgstreamer" not in status["text"] and "/usr/lib" not in status["text"]
+    assert "libgstreamer" in caplog.text  # the real reason is in the log, only there
+    assert host.settings.data["source"] != "player"
+
+
+@pytest.mark.asyncio
+async def test_opening_files_when_the_engine_will_not_load_sends_one_status_not_two(
+    started, monkeypatch: pytest.MonkeyPatch, http
+):
+    from tidalviz import host as host_module
+
+    def refuse() -> None:
+        raise ValueError(f"the file player needs GStreamer ({ENGINE_REASON})")
+
+    monkeypatch.setattr(host_module, "load_player", refuse)
+    host, _ = await started("synthetic:demo")
+    shell = await connect(host, http)
+    await shell.next_json("hello")
+    await host.open_paths([Path("/a.mp3")])
+    statuses = await drain(shell, "status", 0.5)
+    assert [m["text"] for m in statuses] == [ENGINE_STATUS]
+
+
+@pytest.mark.asyncio
+async def test_a_hand_over_superseded_by_a_newer_one_is_not_reported_as_a_failure(
+    started, fake, monkeypatch: pytest.MonkeyPatch, http
+):
+    from tidalviz import host as host_module
+
+    gate = threading.Event()
+    monkeypatch.setattr(host_module, "load_player", lambda: gate.wait(5))
+    host, _ = await started("synthetic:demo")
+    shell = await connect(host, http)
+    await shell.next_json("hello")
+    first = asyncio.create_task(host.open_paths([Path("/a.mp3")]))
+    await asyncio.sleep(0.2)  # the first is in its engine load
+    second = asyncio.create_task(host.open_paths([Path("/b.mp3")]))
+    await asyncio.sleep(0.2)
+    gate.set()
+    await asyncio.gather(first, second)
+    assert await drain(shell, "status", 0.5) == []  # no "Could not open the chosen files"
+    opened = [c[1] for c in fake[-1].calls if c[0] == "open"]
+    assert opened == [
+        [Path("/b.mp3")]
+    ]  # the newest hand-over wins; the superseded one opens nothing
+
+
+@pytest.mark.asyncio
+async def test_another_source_chosen_while_the_engine_loads_wins_and_the_player_never_starts(
+    started, fake, monkeypatch: pytest.MonkeyPatch, http
+):
+    from tidalviz import host as host_module
+
+    gate = threading.Event()
+    monkeypatch.setattr(host_module, "load_player", lambda: gate.wait(5))
+    host, _ = await started("synthetic:demo")
+    shell = await connect(host, http)
+    await shell.next_json("hello")
+    await shell.send({"type": "setSource", "id": "player"})
+    await asyncio.sleep(0.3)  # in the engine load
+    await shell.send({"type": "setSource", "id": "synthetic:silence"})
+    assert (await shell.next_json("sources"))["active"] == "synthetic:silence"
+    gate.set()
+    await asyncio.sleep(0.4)
+    assert fake == []  # no player source was ever built
+    assert host._active_source == "synthetic:silence"
+
+
+@pytest.mark.asyncio
+async def test_stopping_the_host_during_the_engine_load_creates_nothing(
+    tmp_path: Path, fake, monkeypatch: pytest.MonkeyPatch, http
+):
+    from tidalviz import host as host_module
+
+    gate = threading.Event()
+    monkeypatch.setattr(host_module, "load_player", lambda: gate.wait(5))
+    h = Host(
+        root=tmp_path / "home",
+        builtin_dirs=BUILTINS,
+        source_id="synthetic:demo",
+        window=DialogWindow(),
+    )
+    await h.start()
+    shell = await connect(h, http)
+    await shell.next_json("hello")
+    await shell.send({"type": "setSource", "id": "player"})
+    await asyncio.sleep(0.3)  # in the engine load
+    stopping = asyncio.create_task(h.stop())
+    await asyncio.sleep(0.1)
+    gate.set()
+    await stopping
+    await asyncio.sleep(0.3)
+    assert fake == []  # nothing was created on a stopping host
+
+
+@pytest.mark.asyncio
+async def test_a_saved_player_source_whose_engine_will_not_load_falls_back_to_system_audio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, http
+):
+    from tidalviz import host as host_module
+    from tidalviz.capture import SyntheticSource
+    from tidalviz.settings import Settings
+
+    def refuse() -> None:
+        raise ValueError("the file player needs GStreamer (boom)")
+
+    root = tmp_path / "home"
+    Settings(root / "settings.json").update({"source": "player"})
+    monkeypatch.setattr(host_module, "player_available", lambda: True)
+
+    def no_source(root: Path) -> None:
+        refuse()  # what `create_source` does when the engine cannot be imported
+
+    monkeypatch.setattr(host_module, "load_player", refuse)
+    monkeypatch.setattr(host_module, "player_source", no_source)
+    monkeypatch.setattr(host_module, "system_source", lambda: SyntheticSource("silence"))
+    h = Host(root=root, builtin_dirs=BUILTINS, window=FakeWindow())
+    await h.start()
+    try:
+        hello = await (await connect(h, http)).next_json("hello")
+        assert hello["activeSource"] == "system"
     finally:
         await h.stop()
 
@@ -707,14 +854,23 @@ async def test_a_status_from_the_player_before_any_shell_connects_is_not_lost(st
 def saved_source(host: Host) -> str:
     from tidalviz.settings import Settings
 
+    assert host.settings.flush(5)  # the worker thread may still be writing
     return Settings(host.settings.path).data["source"]
+
+
+def saved_quality(host: Host) -> str:
+    from tidalviz.settings import Settings
+
+    assert host.settings.flush(5)
+    return Settings(host.settings.path).data["quality"]
 
 
 @pytest.mark.asyncio
 async def test_a_launch_with_files_does_not_make_the_player_the_saved_source(started, fake, http):
     host, _ = await started("player")  # what `tidalviz FILE` does
     host.settings.update({"quality": "high"})  # any later change saves the whole dict
-    assert host._active_source == "player" and saved_source(host) == "system"
+    assert saved_quality(host) == "high"  # a write really landed ...
+    assert host._active_source == "player" and saved_source(host) == "system"  # ... without it
 
 
 @pytest.mark.asyncio
@@ -722,6 +878,7 @@ async def test_a_hand_over_switches_for_this_run_only(started, fake, http):
     host, _ = await started("synthetic:demo")
     await host.open_paths([Path("/m/a.mp3")])
     host.settings.update({"quality": "high"})
+    assert saved_quality(host) == "high"
     assert host._active_source == "player" and saved_source(host) == "system"
     shell = await connect(host, http)
     assert (await shell.next_json("hello"))["activeSource"] == "player"
@@ -768,10 +925,8 @@ async def test_files_dropped_because_the_source_could_not_be_started_are_reporte
     shell = await connect(host, http)
     await shell.next_json("hello")
     await host.open_paths([Path("/home/me/secret/a.mp3")])
-    texts = []
-    for _ in range(2):
-        texts.append((await shell.next_json("status"))["text"])
-    assert "Could not open the chosen files" in texts and not any("secret" in t for t in texts)
+    texts = [m["text"] for m in await drain(shell, "status", 0.5)]
+    assert texts == ["Could not open the chosen files"]  # one status, and no path in it
 
 
 @pytest.mark.asyncio

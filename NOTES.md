@@ -3,6 +3,113 @@
 Newest first within each milestone. Numbers are from the dev machine unless stated
 (Apple M4 Pro, macOS 26.6) — the PRD's reference machine is an M1 MacBook Air.
 
+## Memory footprint pass (2026-11-21)
+
+Fork only. Linux dev machine (WebKitGTK, Hyprland), window on a hidden special workspace, sound to
+a `fakesink`, every run in its own XDG dirs. **No visible-window run was made**: frame pacing, GPU
+memory and the visualizer-switch stutter are unmeasured (see the end).
+
+- **Tool:** `uv run --extra gtk python -m tools.footprint run <scenario> --label <l>` samples the
+  host, the WebKitWebProcess and the WebKitNetworkProcess from `/proc/<pid>/smaps` and writes a JSON
+  artifact under `.tmp/perf/`; `… compare --base <label> --new <label>` needs 3 repeats a side and
+  exits 1 on a regression (default: total `anon_mb` +15%). A run fails, with no artifact, when a
+  process goes away, a scripted step does not run or more than 5% of the samples cannot be read.
+  The control socket path must fit `AF_UNIX` (108 bytes), so a deeply nested checkout fails.
+- **Metric: `anon_mb` = Pss_Anon + SwapPss.** It repeats within 0.4–2.4% on a quiet machine. PSS
+  alone moved 125% between repeats of the same tree while the machine was swapping, so it is not
+  used. A run taken while the machine swaps (> 100 swap pages/s or memory PSI ≥ 2.0) is flagged and
+  `compare` warns when the two sides differ.
+- **Baseline (quiet machine, 3 repeats):**
+
+  | Scenario | Total | Host | Web | Network | CPU, one core | Threads |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | idle (`synthetic:silence`) | 170.8 MB | 92.7 | 55.0 | 23.0 | 1.4% | 55 |
+  | capture | 174.2 MB | 95.7 | 56.1 | 22.3 | 1.6% | 54 |
+  | player, playing | 173.1 MB | 95.6 | 55.2 | 22.3 | 2.6% | 69 |
+
+- **About 46 MB of that is zero-filled pages** (bmalloc's 2 MB blocks, JIT reservations) that the
+  kernel drops without swap I/O. After `memory.reclaim` on the app's own cgroup (`hidden-reclaim`)
+  the total is ~124 MB: host 78.5, web 36.8, network 9.4. Readings of 127–137 MB taken under memory
+  pressure were this figure, not the baseline.
+- **Where it goes:** a blank page in the same window is 157.9 MB, so the shell and Bars add ~16 MB.
+  Other visualizers, same setup: Cosmic Peanut 178.6, Laminar 180.0, Orbit 183.4, Tentacube 190.9.
+  `tracemalloc` sees 31 MB of the host's ~79 MB anonymous memory; numpy buffers are 2.65 MB.
+  Imports, by cumulative cost in a bare interpreter: aiohttp 11.6 MB, pywebview with GTK 8.2,
+  numpy 5.6, Gtk 5.0, asyncio 4.5, Gst 2.6 (8.9 alone), jsonschema 2.2, psutil 0.7, watchfiles 0.6.
+- **Change: GStreamer loads on the first use of the player.** `engine_available()` answers from the
+  installed typelibs; `Host._set_source` loads the engine in a thread. Old tree against new, 3
+  interleaved repeats, both sides swapping: host 83.0 → 80.4 MB (−2.6), total after reclaim
+  124.3 → 121.4 (−2.9). Selecting the player later adds ~6.7 MB to the host. A launch with a file
+  reaches its first block in 0.22 s on both trees. A load failure sends the fixed status "The file
+  player could not start: GStreamer would not load"; the reason is logged, not sent
+  (`docs/protocols.md` §4). `libgstreamer` is mapped either way (WebKitGTK links it); the Gst
+  typelibs are not.
+- **Change: scan memory goes back after a scan.** A scan worker idle for 5 s drops its
+  `Discoverer` and the host calls `malloc_trim(0)` (`tidalviz.memory`, glibc only, one at a time).
+  1,106-track queue, 5 interleaved pairs, all swapping: host 129.2 MB (6.8% spread) → 121.6 (5.4%),
+  **−7.5 MB**, every pair lower (−2.1 to −14.5). A 3-pair set in mixed regimes gave −3.1. In a
+  341 s playback run with 7 track changes the 4 trims took 0.1–0.7 ms; the largest block gap within
+  1 s of a trim was 10.8 ms and 42.8 ms overall (startup), event-loop lag 1.0 ms. Idle scan workers
+  make 0 voluntary switches in 60 s.
+- **Measured and left alone:** the demo loop buffer (1.46 MB); jsonschema, psutil and watchfiles
+  (3.5 MB together, each needed at start); WebKit's cache model (`document_viewer`: 170.6 MB, no
+  change); `JSC_jitMemoryReservationSize=33554432` (no change); `MALLOC_ARENA_MAX=1` (−22 MB with
+  the big queue, +18 MB without).
+- **Measured, not applied (owner's call, after a visible run):**
+  `WEBKIT_DISABLE_DMABUF_RENDERER=1` is 151.0 MB hidden (−23, all in the web process), rendering
+  cost unknown. `Malloc=1` (bmalloc → system malloc, a WebKit debugging switch) is −13 to −21 MB
+  before reclaim and no different after it. Unloading the visualizer while the window is hidden
+  would save 4–19 MB by plugin at the cost of a reload on show.
+- **Hidden CPU, host process, 60 s each** (ms of CPU per second; the hop rate is 93.7/s in every
+  state and no frame is published while hidden):
+
+  | State | Host | player thread | analysis thread |
+  | --- | --- | --- | --- |
+  | player, playing | 25.5 | 7.7 | 9.2 |
+  | player, paused | 13.0 | 4.2 | 6.8 |
+  | player, empty queue | 10.7 | 2.5 | 6.3 |
+  | `synthetic:silence` | 12.5 | — | 6.7 |
+  | `synthetic:demo` | 15.3 | — | 10.2 |
+
+  Paused costs what silence costs: the player sends a silence block every hop (above, "Silence
+  blocks") and analysis keeps running while hidden by the 2026-10-11 decision. Stopping analysis
+  while hidden would save about 1 point of a core and make the beat tracker lock again on show; not
+  done.
+- **Change: settings are written by a worker thread** (`tidalviz.settings_writer`, on from
+  `Host.start`; `Host.stop` flushes). `atomic_write_json` waits for an `fsync`, 6–14 ms here
+  (btrfs on NVMe, whatever the payload), and ran on the asyncio loop for every `select`, `params`,
+  shell setting and `setSource`. Same 19-switch sequence driven through the shell, hidden, old tree
+  against new, 2 runs each: save time on the loop 14.3 ms median (28.8 max) → 0.02 (0.05); largest
+  loop lag within 0.5 s of a switch 13.4 ms median → 0.8; `select` to the first plugin request
+  14.6 ms → 0.6. 18 changes, 18 writes, in order; 30 selects 20 ms apart then quit leave the last
+  one on disk. A quit 0.3 ms after a change keeps it. A process killed by a signal within a few
+  milliseconds of a change loses that change (the file stays the previous valid JSON, no temp file
+  left); the app installs no signal handlers. A write that fails logs one warning and the next
+  change is saved. The idle writer thread makes 0 switches in 120 s.
+- **Other loop stalls seen in those runs, not changed:** a 4–8 ms step of the HTTP handler on some
+  switches is one `os.sendfile` call (aiohttp 3.14.3 sends bodies with `loop.sendfile`, on the loop
+  thread) waiting in the kernel with ~0.1 ms of CPU, on 13–22 KB files that otherwise take
+  0.02–0.04 ms. It was 5 of 668 calls while the measuring hook wrote its own file every 15 s and
+  0 of 411 (max 0.44 ms) with that off, also with the page cache evicted first, so it may be the
+  measurement. Not GC (one gen-2 collection per run, 6–7 ms, at start; gen 0 median 0.04 ms),
+  not Python code, not the GIL. The first `_stats_loop` tick takes 4–8 ms once per launch
+  (`monitor_refresh_hz` importing on first use); later ticks stay under 2 ms. Overall loop lag p99
+  is 0.1 ms.
+- **Reloading a visualizer re-fetches files:** `/r/` is `no-cache`, so its JavaScript modules are
+  revalidated (304) and its `.vert`/`.frag`/`.glsl` files and the `/v/` page come back as full
+  200s; `/sdk/` and `/lib/three/` (immutable) are not asked for again. A switch makes 1–21
+  requests over 5–240 ms. Whether this shows as stutter is unmeasured.
+- **Startup, hidden, machine under load:** imports 0.34 s, host started 0.43, window shown 0.90,
+  shell loaded 1.17. Peak ~340–380 MB in the first 5 s, mostly file pages. No growth over a
+  10-minute hidden player run.
+- **Not measured:** anything with the window on screen — fps and frame pacing, GPU and render
+  memory by DPR, first frame and first sound, a visible 15-minute run, and the stutter on a
+  visualizer switch. The `switch` scenario and its analysis exist and have never run on a real
+  window. Suspected causes of the stutter, from reading the code only: a new plugin iframe is held
+  near 30 fps until the host's click, which waits for the first 1 s perf report; plugin load and
+  synchronous shader compiles block the one shared main thread; two full-resolution plugins render
+  through the 1.5 s crossfade; the quality scale restarts at 1.0 per iframe.
+
 ## Local-file player (2026-11-19)
 
 The `player` source ("Files") plays local audio files and feeds the analysis the samples it sends

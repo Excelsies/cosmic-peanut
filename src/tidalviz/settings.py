@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from tidalviz.plugins.store import atomic_write_json
+from tidalviz.settings_writer import LatestWriter, Write
 
 QUALITY_MODES = ("auto", "high", "balanced", "battery")
 VISUAL_OPACITY_MIN = 0.1  # same floor as web/shell/validate.js
@@ -70,6 +71,7 @@ class Settings:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.data: dict[str, Any] = copy.deepcopy(DEFAULTS)
+        self._writer: LatestWriter | None = None
         try:
             loaded: Any = json.loads(path.read_text())
         except FileNotFoundError:
@@ -111,6 +113,27 @@ class Settings:
         self.data["params"][key] = dict(values)
         self.save()
 
+    def enable_background_writes(self, write: Write | None = None) -> None:
+        """Move disk writes to one worker thread (the running host opts in; `write` is a test
+        seam, default `atomic_write_json`). Memory stays synchronous; `close` flushes."""
+        if self._writer is None:
+            self._writer = LatestWriter(self.path, lambda: write or atomic_write_json)
+
+    def close(self, timeout: float = 5.0) -> None:
+        """Flush any background write (bounded wait); later saves are synchronous again."""
+        writer, self._writer = self._writer, None
+        if writer is not None:
+            writer.close(timeout)
+
+    def flush(self, timeout: float = 5.0) -> bool:
+        """Wait for the pending and in-flight write to land; the writer stays on. True when
+        there is nothing outstanding (always, without background writes)."""
+        writer = self._writer
+        return True if writer is None else writer.flush(timeout)
+
     def save(self) -> None:
+        writer = self._writer
+        if writer is not None and writer.submit(copy.deepcopy(self.data)):
+            return  # snapshot taken here, written elsewhere
         self.path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(self.path, self.data)

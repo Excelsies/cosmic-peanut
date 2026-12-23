@@ -254,6 +254,11 @@ def _discoverer() -> Any:
     return d
 
 
+def release_discoverer() -> None:
+    """Drop this thread's Discoverer (its pipeline and decoders); the next probe makes a new one."""
+    _local.d = None
+
+
 def _tag(taglists: list[Any], name: str) -> str:
     value = ""
     for tl in taglists:  # later lists (the audio stream's own) win over the container's

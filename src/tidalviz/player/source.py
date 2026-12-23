@@ -25,6 +25,7 @@ import numpy as np
 
 from tidalviz.capture.base import OnSamples, SourceFormat
 from tidalviz.capture.transport import Changed, NowPlaying, QueueSnapshot, StatusSink
+from tidalviz.memory import release_free_memory
 from tidalviz.player import engine
 from tidalviz.player.engine import BLOCK, CHANNELS, SAMPLE_RATE, EngineError
 from tidalviz.player.library import AUDIO_EXTENSIONS, collect_audio_files
@@ -54,6 +55,12 @@ class _Seek:
 
     def __call__(self) -> None:
         self.run(self.seconds, self.serial)
+
+
+def _release_scan_memory() -> None:
+    """An idle scan worker lets go of its Discoverer and hands freed heap back to the system."""
+    engine.release_discoverer()
+    release_free_memory()
 
 
 class PlayerSource:
@@ -105,7 +112,7 @@ class PlayerSource:
         self.failed.clear()
         stop = self._stop = threading.Event()  # this worker's own: nothing can un-stop it later
         self._pb.cancelled = stop.is_set
-        pool = ScanPool(self._probe, self._probed)
+        pool = ScanPool(self._probe, self._probed, on_worker_idle=_release_scan_memory)
         self._pb.pool = pool
         pool.submit(t for t in self._pb.queue.tracks if t.playable is None)
         self._thread = threading.Thread(

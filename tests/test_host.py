@@ -978,3 +978,54 @@ async def test_a_launch_override_that_is_gone_never_touches_the_saved_source(
     finally:
         await h.stop()
     assert Settings(root / "settings.json").data["source"] == "synthetic:demo"
+
+
+@pytest.mark.asyncio
+async def test_select_writes_settings_off_the_loop_and_stop_flushes(
+    tmp_path: Path, window: FakeWindow, http, monkeypatch: pytest.MonkeyPatch
+):
+    import tidalviz.settings as settings_mod
+
+    threads: list[str] = []
+    real = settings_mod.atomic_write_json
+
+    def recording(path: Path, obj: Any) -> None:
+        threads.append(threading.current_thread().name)
+        real(path, obj)
+
+    monkeypatch.setattr(settings_mod, "atomic_write_json", recording)
+    root = tmp_path / "home"
+    h = Host(root=root, builtin_dirs=BUILTINS, source_id="synthetic:demo", window=window)
+    await h.start()
+    loop_thread = threading.current_thread().name
+    shell = await connect(h, http)
+    await shell.next_json("hello")
+    await shell.send({"type": "select", "key": "builtin/bars"})
+    for _ in range(200):
+        if h.settings.data["active"] == "builtin/bars":
+            break
+        await asyncio.sleep(0.01)
+    await h.stop()
+    saved = json.loads((root / "settings.json").read_text())
+    assert saved["active"] == "builtin/bars"
+    assert threads and loop_thread not in threads
+
+
+@pytest.mark.asyncio
+async def test_stop_flushes_settings_even_when_an_earlier_step_raises(
+    tmp_path: Path, window: FakeWindow, monkeypatch: pytest.MonkeyPatch
+):
+    root = tmp_path / "home"
+    h = Host(root=root, builtin_dirs=BUILTINS, source_id="synthetic:demo", window=window)
+    await h.start()
+
+    def broken() -> None:
+        raise RuntimeError("watcher stuck")
+
+    monkeypatch.setattr(h.watcher, "stop", broken)
+    h.settings.update({"quality": "battery"})
+    with pytest.raises(RuntimeError, match="watcher stuck"):
+        await h.stop()
+    assert json.loads((root / "settings.json").read_text())["quality"] == "battery"
+    monkeypatch.undo()
+    await h.stop()  # the failed stop left the rest running; shut it down for real

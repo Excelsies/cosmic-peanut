@@ -18,6 +18,7 @@ __all__ = [
     "SyntheticSource",
     "app_source",
     "list_audio_apps",
+    "load_player",
     "player_available",
     "player_source",
     "read_wav",
@@ -64,6 +65,14 @@ def player_available() -> bool:
     from tidalviz.player import engine_available
 
     return engine_available()
+
+
+def load_player() -> None:
+    """Load the player's GStreamer engine now (slow: call off the event loop). ValueError, with
+    the reason, when it cannot be loaded."""
+    from tidalviz.player import load_engine
+
+    load_engine()
 
 
 def player_source(root: Path) -> AudioSource:

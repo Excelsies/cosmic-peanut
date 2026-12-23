@@ -171,10 +171,12 @@ def main(argv: list[str] | None = None) -> None:
     try:
         webview.start(debug=dev)  # pyright: ignore[reportUnknownMemberType]
     finally:
-        if listener is not None:
-            listener.close()
-        asyncio.run_coroutine_threadsafe(host.stop(), loop).result(timeout=10)
-        loop.call_soon_threadsafe(loop.stop)
+        try:
+            if listener is not None:
+                listener.close()
+        finally:  # a failing listener must not skip the stop (and the settings flush in it)
+            asyncio.run_coroutine_threadsafe(host.stop(), loop).result(timeout=10)
+            loop.call_soon_threadsafe(loop.stop)
 
 
 def _finish_bench(host: "Host", window: "PyWebviewWindow", args: argparse.Namespace) -> None:

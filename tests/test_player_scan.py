@@ -196,3 +196,68 @@ def test_a_track_submitted_twice_is_probed_once_even_with_free_workers():
     assert wait_for(lambda: got == ["0"])
     pool.close()
     assert probed == ["0"]
+
+
+def test_an_idle_worker_calls_on_worker_idle_once_per_quiet_spell_on_its_own_thread():
+    calls: list[int] = []
+    lock = threading.Lock()
+
+    def on_worker_idle() -> None:
+        with lock:
+            calls.append(threading.get_ident())
+
+    pool = ScanPool(
+        lambda p: ProbeResult(True),
+        lambda t, r: None,
+        on_worker_idle=on_worker_idle,
+        idle_s=0.3,
+        workers=2,
+    )
+    pool.submit(tracks(6))
+    assert wait_for(lambda: len(set(calls)) == 2, timeout=5)  # both workers called back
+    time.sleep(0.8)  # well over two idle periods with nothing to do
+    assert len(calls) == len(set(calls))  # no worker called twice in one quiet spell
+    assert threading.get_ident() not in calls
+    n = len(calls)
+    pool.submit(tracks(2))  # work again (some worker picks it up), then quiet again
+    assert wait_for(lambda: len(calls) > n, timeout=5)
+    pool.close()
+
+
+def test_workers_are_not_idle_while_there_is_work():
+    calls: list[int] = []
+    release = threading.Event()
+
+    def probe(p: Path) -> ProbeResult:
+        release.wait(2)
+        return ProbeResult(True)
+
+    pool = ScanPool(
+        probe, lambda t, r: None, on_worker_idle=lambda: calls.append(1), idle_s=0.05, workers=1
+    )
+    pool.submit(tracks(2))
+    time.sleep(0.3)  # the one worker is busy in a probe the whole time
+    assert calls == []
+    release.set()
+    assert wait_for(lambda: len(calls) == 1)
+    pool.close()
+
+
+def test_a_failing_on_worker_idle_does_not_stop_the_worker():
+    got: list[str] = []
+
+    def boom() -> None:
+        raise RuntimeError("trim failed")
+
+    pool = ScanPool(
+        lambda p: ProbeResult(True),
+        lambda t, r: got.append(t.path.stem),
+        on_worker_idle=boom,
+        idle_s=0.05,
+        workers=1,
+    )
+    pool.submit(tracks(1))
+    time.sleep(0.2)  # idle: the callback raised
+    pool.submit(tracks(2))
+    assert wait_for(lambda: len(got) == 3)
+    pool.close()
