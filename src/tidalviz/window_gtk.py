@@ -22,13 +22,16 @@ NVIDIA_DRIVER = Path("/proc/driver/nvidia/version")
 def configure_gl_environment(
     environ: MutableMapping[str, str] = os.environ, *, nvidia_marker: Path = NVIDIA_DRIVER
 ) -> None:
-    """Keep WebKitGTK alive on NVIDIA under native Wayland; call before GTK starts.
+    """Work around NVIDIA in WebKitGTK; call before GTK starts.
 
-    Explicit sync crashes it on launch; disabling it keeps the DMA-BUF path (NOTES.md → Linux
-    support). Only set when the NVIDIA driver is loaded; a value the user set wins.
+    Explicit sync crashes it on launch under native Wayland; disabling it keeps the DMA-BUF path
+    (NOTES.md → Linux support). ANGLE's parallel shader compile freezes the web process at every
+    new WebGL context: the driver stops its compiler threads in 50 ms sleeps on the main thread.
+    Only set when the NVIDIA driver is loaded; a value the user set wins.
     """
     if nvidia_marker.exists():
         environ.setdefault("__NV_DISABLE_EXPLICIT_SYNC", "1")
+        environ.setdefault("ANGLE_FEATURE_OVERRIDES_ENABLED", "disableNativeParallelCompile")
 
 
 def monitor_refresh_hz(widget: Any) -> float:

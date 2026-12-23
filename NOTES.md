@@ -3,6 +3,73 @@
 Newest first within each milestone. Numbers are from the dev machine unless stated
 (Apple M4 Pro, macOS 26.6) — the PRD's reference machine is an M1 MacBook Air.
 
+## Visualizer switch, measured on screen (2026-12-23)
+
+`tools.footprint` with the window visible, sound off, built-in list stepped with `n`; 140 switches on
+two monitors, before the fixes below. The machine was in use (load 2-9, swapping), so single figures
+are approximate; the pattern held in all seven runs. Shader cache warm unless stated.
+
+| | DP-1, 3840x2160 at 30 Hz, scale 1.5 | HDMI-A-1, 2560x1440 at 280 Hz, scale 1 |
+| --- | --- | --- |
+| Steady state, all 20 visualizers, full window | 31 fps, p95 33 ms | 60 fps, p95 18-19 ms, 0 missed |
+| Canvas at full window | 5120x2880 (`dpr` 2) | 2560x1440 |
+| GPU memory, web process | 737-1173 MB | 340-510 MB |
+| Freeze while a WebGL plugin loads | 50-250 ms, nearly every switch | same |
+| New plugin held near 30 fps after ready | hidden by the monitor's own rate | 923-1035 ms, 60 of 60 switches |
+
+- **The freeze is `getContext`.** Creating the new iframe's WebGL context blocks the one web process
+  main thread, so the old plugin and the shell stop too. The cost sits 1-13 ms above a multiple of
+  50 ms (50 to 200, about equally often) and does not depend on window size, monitor, context
+  attributes or live contexts. 2D plugins cost 0-3 ms.
+- **A cold shader cache adds a synchronous compile** at the first link-status read: Tetraballs 841 ms,
+  Skull Trip 311, Eclipse 104, Blaze 79. Warm: under 10 ms.
+- **The hold** is WebKit's limit on a never-clicked iframe; the click waited for the SDK's first perf
+  report at 1 s.
+- **Crossfade:** two plugins drawing at once drop one or two frames a switch on DP-1 and none on
+  HDMI-A-1 once both run at 60. With `ease` on both layers the combined coverage fell to 0.75 at
+  440 ms.
+- **Ruled out:** quality-controller resizes after a switch (0 in 140) and removing the old iframe.
+- **DP-1 draws 1.78x the panel's pixels:** GTK 3 has no fractional scale, so scale 1.5 becomes
+  `dpr` 2 and Hyprland scales the result down.
+
+**What changed**
+- **No wait in `getContext`:** the host sets `ANGLE_FEATURE_OVERRIDES_ENABLED` to
+  `disableNativeParallelCompile` on NVIDIA. ANGLE calls `glMaxShaderCompilerThreadsKHR` for every
+  context, and the driver (620.85.02) answers by sleeping in 50 ms steps until its compiler threads
+  have stopped. Hidden, 54 contexts each way: median 103 -> 1 ms, max 203 -> 22. WebGL then has no
+  `KHR_parallel_shader_compile`. It is an ANGLE debug switch; without it the wait returns.
+- **Early click:** see "Throttle click" below. The new plugin runs at 60 fps from ready.
+- **Crossfade:** opaque, the old frame stays whole under the new one, which brings the backdrop
+  (coverage 1.0). Transparent, the old frame leaves on `cubic-bezier(0.2, 0, 0.2, 0.1)`: at least
+  0.90, and it stays visible longer behind a sparse picture (0.58 half way, was 0.20). WebKitGTK
+  ignores `mix-blend-mode: plus-lighter` on composited layers.
+- **A second switch waits for the fade.** The ready frame is paused and promoted when the fade ends,
+  up to ~1.4 s after the press; a burst shows only the last one. Dropping the oldest frame at once
+  left 0.12-0.24 coverage. Never more than 3 frames are alive, 2 drawing. Two frames fading out at
+  once was tried: more code, and it paused the wrong one.
+- **Refresh rate:** not read while hidden, read again on show and after a move. A special workspace
+  opens on the focused monitor, so the 30 Hz cap of DP-1 used to stay for 1-1.5 s after a return.
+- **Keyboard focus:** the shell takes focus back after the click also when the window itself is
+  unfocused, where no `blur` arrives.
+
+**Result**, same runs repeated with the fixes (two full-window runs a side, load 8-15):
+
+| Per switch | DP-1 before | DP-1 after | HDMI-A-1 before | HDMI-A-1 after |
+| --- | --- | --- | --- | --- |
+| `getContext`, median / max ms | 103 / 202 | 3 / 43 | 103 / 213 | 2-6 / 56 |
+| Worst gap while loading, median ms | 126 | 52 | 114 | 24-36 |
+| New plugin at 60 fps after ready | - | - | 1000 ms | 0 ms |
+| New plugin's missed frames in 20 fades | 21-43 | 36-39 | 607 | 4-9 |
+| Process memory, mean MB | 213 | 207 | 218 | 223 |
+| GPU memory, web process, mean MiB | 1142 | 1166 | - | - |
+
+- What still stalls is the new plugin's own set-up: 100-166 ms for Undertow, Orbit and Tentacube on
+  DP-1. Not profiled.
+- GPU memory rises during a fade and falls back within 4 s. HDMI-A-1: +76 MiB for one switch, +118
+  for a double one; DP-1: +530-650 and +830.
+- At 30 Hz a busy fade can report 21-23 fps, which reads as throttled, so the host sends a click that
+  cannot help. One early click also goes out at launch, before the refresh rate is known. Harmless.
+
 ## Linux: transparent window under a user GTK stylesheet (2026-12-07)
 
 **Machine:** Ubuntu 26.04, GNOME Shell 50 on Wayland, GTK 3.24, WebKitGTK 2.52, with a full theme
@@ -24,8 +91,7 @@ next launch. Not fixed.
 ## Memory footprint pass (2026-11-21)
 
 Fork only. Linux dev machine (WebKitGTK, Hyprland), window on a hidden special workspace, sound to
-a `fakesink`, every run in its own XDG dirs. **No visible-window run was made**: frame pacing, GPU
-memory and the visualizer-switch stutter are unmeasured (see the end).
+a `fakesink`, every run in its own XDG dirs. The visible-window runs are in the section above.
 
 - **Tool:** `uv run --extra gtk python -m tools.footprint run <scenario> --label <l>` samples the
   host, the WebKitWebProcess and the WebKitNetworkProcess from `/proc/<pid>/smaps` and writes a JSON
@@ -73,11 +139,10 @@ memory and the visualizer-switch stutter are unmeasured (see the end).
   (3.5 MB together, each needed at start); WebKit's cache model (`document_viewer`: 170.6 MB, no
   change); `JSC_jitMemoryReservationSize=33554432` (no change); `MALLOC_ARENA_MAX=1` (−22 MB with
   the big queue, +18 MB without).
-- **Measured, not applied (owner's call, after a visible run):**
-  `WEBKIT_DISABLE_DMABUF_RENDERER=1` is 151.0 MB hidden (−23, all in the web process), rendering
-  cost unknown. `Malloc=1` (bmalloc → system malloc, a WebKit debugging switch) is −13 to −21 MB
-  before reclaim and no different after it. Unloading the visualizer while the window is hidden
-  would save 4–19 MB by plugin at the cost of a reload on show.
+- **Rejected after the visible runs:** `WEBKIT_DISABLE_DMABUF_RENDERER=1` (23 MB less hidden, but
+  Orbit draws at 8-9 fps instead of 31 and anonymous memory rises when visible) and `Malloc=1`
+  (13-21 MB less hidden, nothing gained visible). Unloading the visualizer while the window is
+  hidden would save 4-19 MB by plugin at the cost of a reload on show; not done.
 - **Hidden CPU, host process, 60 s each** (ms of CPU per second; the hop rate is 93.7/s in every
   state and no frame is published while hidden):
 
@@ -120,13 +185,6 @@ memory and the visualizer-switch stutter are unmeasured (see the end).
 - **Startup, hidden, machine under load:** imports 0.34 s, host started 0.43, window shown 0.90,
   shell loaded 1.17. Peak ~340–380 MB in the first 5 s, mostly file pages. No growth over a
   10-minute hidden player run.
-- **Not measured:** anything with the window on screen — fps and frame pacing, GPU and render
-  memory by DPR, first frame and first sound, a visible 15-minute run, and the stutter on a
-  visualizer switch. The `switch` scenario and its analysis exist and have never run on a real
-  window. Suspected causes of the stutter, from reading the code only: a new plugin iframe is held
-  near 30 fps until the host's click, which waits for the first 1 s perf report; plugin load and
-  synchronous shader compiles block the one shared main thread; two full-resolution plugins render
-  through the 1.5 s crossfade; the quality scale restarts at 1.0 per iframe.
 
 ## Local-file player (2026-11-19)
 
@@ -329,7 +387,9 @@ estimate from the audit, not a measurement here.
   `tidalviz.hyprland` follows socket2 (only when
   `HYPRLAND_INSTANCE_SIGNATURE` is set; `TIDALVIZ_HYPRLAND_VISIBILITY=0` turns it off) and the host
   sends `windowVisibility`: the shell pauses plugins as for a hidden page, the host stops
-  publishing, analysis keeps running. Visible: a monitor's active or open special workspace,
+  publishing, analysis keeps running. Workspaces are matched by `address` on Hyprland 0.57, which
+  gives special and named ones no `id`, and by `id` on 0.56; an unknown shape counts as visible and
+  logs one warning. Visible: a monitor's active or open special workspace,
   pinned, a screencast seen starting, our window not listed, any read failure. Gaps: overview
   plugins (hyprexpo) show a paused frame; group tabs, occlusion and DPMS-off still count as
   visible; a screencast started before launch is seen only when it next resumes after a 500 ms
@@ -339,7 +399,9 @@ estimate from the audit, not a measurement here.
 
 **Shell and SDK**
 - **Throttle click: the shell decides.** Active iframe only, 15–35 fps and
-  < 0.8 × min(60, `fpsCap`), sent as `perf.throttled`; the host clicks only on that. WebKit holds a
+  < 0.8 × min(60, `fpsCap`), sent as `perf.throttled`; the host clicks when `perf.clickable` is
+  also true (nothing covers the window's centre), and on the shell's `unthrottle` as soon as a new
+  iframe is ready (2026-12-23). WebKit holds a
   never-clicked iframe near 20 fps on macOS but ~30 on Linux (Playwright's WebKit: ~31), so the
   first band, 15–25, never clicked here. Battery's 30 fps cap or a 30 Hz monitor no longer takes the
   pointer; a plugin GPU-bound below 15 fps is deliberately not clicked.

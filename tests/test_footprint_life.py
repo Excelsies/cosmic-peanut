@@ -11,6 +11,8 @@ import pytest
 
 from tools import footprint_life as fl
 
+linux_only = pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
+
 
 def alive(pid: int) -> bool:
     try:
@@ -81,6 +83,7 @@ def spawn_orphaning_tree() -> tuple[int, int]:
     return p.pid, child
 
 
+@linux_only
 def test_stop_tree_kills_marked_children_that_outlive_their_root():
     root, child = spawn_orphaning_tree()
     assert alive(child)
@@ -89,6 +92,7 @@ def test_stop_tree_kills_marked_children_that_outlive_their_root():
     assert not alive(child)
 
 
+@linux_only
 def test_a_process_with_the_run_dir_only_on_its_command_line_is_not_ours_and_survives():
     innocent = subprocess.Popen(
         [sys.executable, "-c", "import time;time.sleep(60)", MARK[1] + "/app.log"]
@@ -103,6 +107,7 @@ def test_a_process_with_the_run_dir_only_on_its_command_line_is_not_ours_and_sur
         innocent.wait()
 
 
+@linux_only
 def test_a_process_started_with_the_variable_is_found_by_exact_key_value():
     ours = spawn_marked("sleep", "60")
     other = spawn_marked("sleep", "60", value=MARK[1] + "-2")  # same prefix, different value
@@ -116,6 +121,7 @@ def test_a_process_started_with_the_variable_is_found_by_exact_key_value():
             p.wait()
 
 
+@linux_only
 def test_a_reused_pid_with_a_different_start_time_is_not_signalled():
     p = subprocess.Popen(["sleep", "60"])  # not marked, not our tree
     try:
@@ -131,6 +137,7 @@ def test_a_reused_pid_with_a_different_start_time_is_not_signalled():
         p.wait()
 
 
+@linux_only
 def test_stop_tree_reports_what_it_could_not_stop(monkeypatch: pytest.MonkeyPatch):
     p = subprocess.Popen(["sleep", "60"])
     monkeypatch.setattr(os, "kill", lambda pid, sig: None)  # nothing can be killed

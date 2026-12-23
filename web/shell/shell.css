@@ -60,6 +60,13 @@ button, input, select { font: inherit; color: inherit; }
   transition: opacity 1.5s ease;
 }
 .viz-frame.instant { transition: none; }
+/* Two frames both part way cover less than one (0.75 half way), so the picture dims. Opaque: the
+   old one stays whole underneath, and the new one brings the backdrop so it hides it fully. */
+.shell:not(.transparent) .viz-frame.entering { background: var(--bg); }
+.shell:not(.transparent) .viz-frame.leaving { opacity: 1 !important; } /* over the host's inline 0 */
+/* Transparent: both fade, or the old one would show through the new one until it is removed. The
+   old one goes later than the new one's `ease`: two solid pictures cover 0.9 at worst. */
+.shell.transparent .viz-frame.leaving { transition-timing-function: cubic-bezier(0.2, 0, 0.2, 0.1); }
 
 .empty {
   position: absolute; inset: 0; display: grid; place-content: center; justify-items: center;

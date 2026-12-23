@@ -1,5 +1,7 @@
 // Measurement probe for tools.footprint (switch timeline). Injected by tools/footprint_app.py as a
 // document-start user script in every frame of the shell's web view; not part of the product.
+// Each plugin frame also reports `draws`, one stamp per animation frame in which it drew: that is its
+// frame delivery, which our own animation-frame loop (`raf`, a stall proxy) does not show.
 // Every time is epoch milliseconds (performance.timeOrigin + performance.now(), 1 ms resolution),
 // so events from the shell and from the plugin iframes (same web process) sort on one axis.
 (() => {
@@ -15,7 +17,19 @@
   // unable to run a frame callback (a stall, or a throttled frame), whatever the plugin does.
   const raf = new Float64Array(1 << 17);
   let rafN = 0;
+  // The plugin's own frames: the time of its first draw call in each animation frame. Our loop was
+  // registered first (document start), so it runs first in every frame and re-arms the flag.
+  let drew = false;
+  /** @type {number[]} */
+  const draws = [];
+  const noteDraw = () => {
+    if (!drew) {
+      drew = true;
+      draws.push(now());
+    }
+  };
   const loop = (ts) => {
+    drew = false;
     if (rafN < raf.length) raf[rafN++] = performance.timeOrigin + ts;
     requestAnimationFrame(loop);
   };
@@ -43,6 +57,7 @@
       const orig = proto[name];
       if (typeof orig !== "function") continue;
       proto[name] = function (...a) {
+        noteDraw();
         if (!firstDraw) {
           firstDraw = true;
           mark("first_draw", name);
@@ -92,6 +107,7 @@
       for (const name of ["fillRect", "fill", "stroke", "drawImage"]) {
         const orig = C2.prototype[name];
         C2.prototype[name] = function (...a) {
+          noteDraw();
           if (!first2d) {
             first2d = true;
             mark("first_draw", "2d." + name);
@@ -125,6 +141,7 @@
         path,
         ev: ev.slice(sentEv),
         raf: Array.from(raf.subarray(sentRaf, rafN)),
+        draws: draws.splice(0),
         gl,
         final: !!final,
       };
@@ -151,9 +168,10 @@
     window.addEventListener("message", (e) => {
       const d = e.data;
       if (!d || d.__fp !== 1) return;
-      const f = (frames[d.iid] ||= { path: d.path, ev: [], raf: [], res: [], gl: null });
+      const f = (frames[d.iid] ||= { path: d.path, ev: [], raf: [], draws: [], res: [], gl: null });
       for (const x of d.ev) f.ev.push(x);
       for (const x of d.raf) f.raf.push(x);
+      for (const x of d.draws) f.draws.push(x);
       if (d.res) f.res = d.res;
       f.gl = d.gl;
       if (d.final) f.final = true;

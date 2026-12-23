@@ -4,13 +4,18 @@ import ctypes
 import mmap
 import os
 import random
+import sys
 from pathlib import Path
+
+import pytest
 
 from tools import footprint_zero as fz
 
 MB = 1024 * 1024
+linux_only = pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
 
 
+@linux_only
 def test_zero_filled_pages_are_counted_apart_from_pages_with_content():
     zeros = bytearray(24 * MB)
     zeros[::4096] = bytes(len(zeros[::4096]))  # write zero to every page: present but all zeros
@@ -31,6 +36,7 @@ def _vma_start_containing(addr: int) -> int:
     raise AssertionError(f"{addr:#x} is in no mapping")
 
 
+@linux_only
 def test_top_regions_name_where_the_zero_pages_are():
     # Own the allocation: an anonymous mmap is always its own mapping at a known address. (A
     # bytearray of this size is served by malloc, which after earlier tests have freed big buffers
@@ -54,12 +60,11 @@ def test_top_regions_name_where_the_zero_pages_are():
 
 
 def test_a_process_we_cannot_read_gives_a_clear_error():
-    import pytest
-
     with pytest.raises((PermissionError, ProcessLookupError, FileNotFoundError)):
         fz.scan_zero_pages(1)  # init: not ours
 
 
+@linux_only
 def test_the_scan_reads_the_pagemap_in_chunks_and_the_answer_does_not_depend_on_the_chunk_size():
     zeros = bytearray(8 * MB)
     zeros[::4096] = bytes(len(zeros[::4096]))
@@ -70,12 +75,14 @@ def test_the_scan_reads_the_pagemap_in_chunks_and_the_answer_does_not_depend_on_
     del zeros
 
 
+@linux_only
 def test_a_scan_with_a_spent_time_budget_stops_and_says_it_is_partial():
     r = fz.scan_zero_pages(os.getpid(), budget_s=0.0)
     assert r["complete"] is False
     assert r["elapsed_s"] >= 0
 
 
+@linux_only
 def test_a_short_pagemap_read_means_the_mapping_vanished_and_is_skipped(monkeypatch):
     real = fz._pagemap_entries
 

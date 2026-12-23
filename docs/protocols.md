@@ -229,7 +229,7 @@ Host → shell:
 | `installResult` | `id`, `ok`, `error?` |
 | `updates` | `repos: {repo, commit, message}[]` |
 | `disabled` | `key`, `reason` — hung/crashed plugin was disabled |
-| `display` | `refreshHz` — the window's monitor refresh rate changed (polled 1/s while a shell is connected) |
+| `display` | `refreshHz` — the window's monitor refresh rate changed. Polled 1/s while a shell is connected, and read again at once when the window is shown or (Hyprland) may have moved. Not read while the window is hidden: the last rate stands |
 | `windowVisibility` | `visible: bool` — whether the window is on screen as far as the host can tell; sent after every `hello` and on every change. Only Hyprland (Linux) is watched (`tidalviz.hyprland`: socket2 events, then `j/clients` + `j/monitors`): hidden means no window of the host process is mapped on a monitor's active or open special workspace, and none is pinned, with no screencast seen running (only casts whose start the watcher saw while connected; Hyprland re-sends a session's start after every 500 ms pause in its frames). Everywhere else, and whenever Hyprland can't be read, it stays `true` (fail open; `TIDALVIZ_HYPRLAND_VISIBILITY=0` turns the watcher off). While `false` the host sends no frames. The shell treats the window as visible only when this and `document.visibilityState` both say so; either one hiding it pauses plugins (§5 `visibility`), the ready timeout and auto-cycle, and sends `visibility` |
 
 `VizInfo = { key, repo, id, name, description, author, renderer, thumbnailUrl|null, params:
@@ -248,7 +248,8 @@ Shell → host:
 | `setSource` | `id` |
 | `settings` | partial settings object (persisted): `quality`, `reduceFlashing`, `autoCycleSeconds` (0 = off), `hudVisible`, `photosensitivityNoticeSeen`, `transparent`, `backgroundOpacity` (0–1, default 0), `visualOpacity` (0.1–1, default 1), … — the opacities apply only while `transparent` is on; out-of-range values are ignored. `hello.settings` returns the same keys |
 | `pluginError` | `key`, `message`, `file?`, `line?`, `fatal: bool` |
-| `perf` | `key`, `fps`, `frameMsP50`, `frameMsP99`, `pluginMsP50`, `shellMs`, `renderScale`, `dropped`, `throttled` (1/s). `throttled`: the active iframe looks held by WebKit's cross-origin throttle, ~20 fps on macOS and ~30 on Linux (15–35 fps and < 0.8 × min(60, `fpsCap`)); the host then sends a native click into the web view, at most every 2 s |
+| `perf` | `key`, `fps`, `frameMsP50`, `frameMsP99`, `pluginMsP50`, `shellMs`, `renderScale`, `dropped`, `throttled`, `clickable` (1/s). `throttled`: the active iframe looks held by WebKit's cross-origin throttle, ~20 fps on macOS and ~30 on Linux (15–35 fps and < 0.8 × min(60, `fpsCap`)). `clickable`: it is `throttled` and a click at the window's centre would reach it (no panel or dialog over it); only then does the host send a native click into the web view, at most every 2 s |
+| `unthrottle` | `key` — a new plugin iframe became ready and active and WebKit will hold it: the host clicks now instead of waiting for its first `perf`. The shell sends it at most once per iframe, only while visible, with a target rate at which 30 fps counts as throttled (`fpsCap` 0 or above 37.5: not Battery, not a 30 Hz monitor) and when the click would reach that iframe; the iframe takes the pointer until the click lands (focus moves into it), at most 500 ms. The host clicks at most every 0.1 s for these, apart from `perf`'s 2 s limit |
 | `onsetSeen` | `frameIndex` — SDK saw the onset of that frame (latency measurement) |
 | `install` | `url` → host fetches, then `installPrompt` |
 | `installConfirm` | `id`, `accept: bool` |
@@ -266,6 +267,10 @@ Persisted settings change in memory at once; the file write (atomic, fsynced) ru
 
 ## 5. Shell ⇄ plugin iframe
 
+At most three plugin iframes are live: the active one, the one fading out, and one loading or
+waiting. A crossfade is never interrupted by the next switch: a plugin that is ready while one runs
+is shown when it ends, and of several switches in that time only the last is shown.
+
 The shell creates `<iframe sandbox="allow-scripts" src="<pageUrl>">` and, after its `load` event,
 a `MessageChannel`. It sends `port2` with `iframe.contentWindow.postMessage({ type: "tidalviz:init",
 ... }, "*", [port2])`. The SDK accepts exactly one init from `window.parent`. Everything afterwards
@@ -276,10 +281,10 @@ Shell → SDK (port):
 | Message | Notes |
 | --- | --- |
 | `{type:"tidalviz:init", params, quality, renderScaleMax, maxDpr, fpsCap, reduceFlashing, visible}` | Via `window.postMessage` with the port. `maxDpr`: auto/high = 0 (native), balanced 1.5, battery 1 (the SDK applies min(live `devicePixelRatio`, `maxDpr`) and re-sizes when the DPR changes); `fpsCap`: 0 = uncapped, battery = 30, and at most `refreshHz` when the monitor runs under 55 Hz (WebKitGTK paces rAF from a 60 Hz timer); `renderScaleMax`: 1 |
-| `ArrayBuffer` | A binary v1 frame, **transferred** (the shell keeps no reference). During a crossfade the second iframe gets a copy |
+| `ArrayBuffer` | A binary v1 frame, **transferred** (the shell keeps no reference). During a crossfade every other iframe that still draws gets a copy |
 | `{type:"params", changed}` | |
 | `{type:"settings", quality?, maxDpr?, fpsCap?, reduceFlashing?}` | |
-| `{type:"visibility", visible}` | Hidden ⇒ SDK stops its rAF loop |
+| `{type:"visibility", visible}` | Hidden ⇒ SDK stops its rAF loop (the canvas keeps its last picture). Also sent to a frame that is ready while a crossfade is still running: it waits, hidden, without audio frames, and gets `visible: true` when its own fade starts |
 | `{type:"pointer", kind, x, y, dx, dy}` | Drag on the stage, active plugin only. `kind` ∈ down/move/up; CSS px in the canvas. SDK validates and calls the plugin's `pointer` hook |
 | `{type:"dispose"}` | SDK calls `dispose()`, then the shell removes the iframe |
 

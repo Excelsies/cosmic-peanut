@@ -186,7 +186,138 @@ async def test_the_monitor_refresh_rate_follows_the_window(host: Host, window: F
     assert (await (await connect(host, http)).next_json("hello"))["refreshHz"] == 30.0
 
 
-def perf(fps: float, *, throttled: bool = False) -> dict[str, Any]:
+class LateReadWindow(FakeWindow):
+    """Like GtkWindow: each call answers with the reading the call before it queued."""
+
+    def __init__(self, hz: float) -> None:
+        super().__init__()
+        self.hz = hz  # the monitor the window is on
+        self.read = 0.0
+
+    def refresh_hz(self) -> float:
+        self.calls.append("read")
+        answer, self.read = self.read, self.hz
+        return answer
+
+
+async def started_host(tmp_path: Path, window: FakeWindow, **options: Any) -> Host:
+    h = Host(
+        root=tmp_path / "home",
+        builtin_dirs=BUILTINS,
+        source_id="synthetic:demo",
+        window=window,
+        **options,
+    )
+    await h.start()
+    return h
+
+
+@pytest.mark.asyncio
+async def test_a_hidden_window_keeps_the_refresh_rate_it_was_drawing_at(
+    tmp_path: Path, http, monkeypatch: pytest.MonkeyPatch
+):
+    """Hyprland parks a hidden window on the focused monitor. Following it there capped the fps
+    to that monitor's rate, and the plugin kept it for a second or two after coming back."""
+    monkeypatch.setattr("tidalviz.host.STATS_INTERVAL_S", 0.05)
+    window = LateReadWindow(280.0)
+    h = await started_host(tmp_path, window)
+    try:
+        shell = await connect(h, http)
+        await shell.next_json("hello")
+        assert (await shell.next_json("display"))["refreshHz"] == 280.0
+        h.set_window_visible(False)
+        window.hz = 30.0
+        with pytest.raises(TimeoutError):
+            await shell.next_json("display", timeout=0.5)
+        window.hz = 280.0
+        h.set_window_visible(True)
+        with pytest.raises(TimeoutError):
+            await shell.next_json("display", timeout=0.8)
+    finally:
+        await h.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_window_shown_on_another_monitor_is_followed_at_once(
+    tmp_path: Path, http, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("tidalviz.host.STATS_INTERVAL_S", 30.0)  # no tick during this test
+    window = LateReadWindow(280.0)
+    h = await started_host(tmp_path, window)
+    try:
+        shell = await connect(h, http)
+        await shell.next_json("hello")
+        h.set_window_visible(False)
+        window.hz = 30.0
+        h.set_window_visible(True)
+        async with asyncio.timeout(1.0):
+            while (await shell.next_json("display"))["refreshHz"] != 30.0:
+                pass
+    finally:
+        await h.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="Hyprland is Linux-only")
+async def test_under_hyprland_a_move_between_shown_workspaces_is_followed_at_once(
+    tmp_path: Path, http, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("tidalviz.host.STATS_INTERVAL_S", 30.0)
+    runtime = Path(tempfile.mkdtemp(prefix="xdg"))  # short: AF_UNIX paths are limited
+    hypr = FakeHyprland(runtime / "hypr" / "sig")
+    hypr.folder.mkdir(parents=True)
+    hypr.clients = [hyprland_client(1, pid=os.getpid())]
+    await hypr.start()
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    monkeypatch.setenv("HYPRLAND_INSTANCE_SIGNATURE", "sig")
+    monkeypatch.delenv("TIDALVIZ_HYPRLAND_VISIBILITY", raising=False)
+    window = LateReadWindow(60.0)
+    h = await started_host(tmp_path, window, watch_hyprland=True)
+    try:
+        shell = await connect(h, http)
+        await shell.next_json("hello")
+        async with asyncio.timeout(2.0):  # the watcher's first look
+            while (await shell.next_json("display"))["refreshHz"] != 60.0:
+                pass
+        await asyncio.sleep(0.8)  # that look's readings are over
+        window.hz = 144.0
+        await hypr.emit("movewindowv2>>0x1,1,1")
+        async with asyncio.timeout(1.0):
+            assert (await shell.next_json("display"))["refreshHz"] == 144.0
+    finally:
+        await h.stop()
+        await hypr.close()
+        shutil.rmtree(runtime, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_many_looks_at_once_read_the_monitor_on_one_schedule(
+    tmp_path: Path, http, monkeypatch: pytest.MonkeyPatch
+):
+    """Every Hyprland event burst asks for the readings; they must not pile up."""
+    monkeypatch.setattr("tidalviz.host.STATS_INTERVAL_S", 30.0)
+    window = LateReadWindow(60.0)
+    h = await started_host(tmp_path, window)
+    try:
+        shell = await connect(h, http)
+        await shell.next_json("hello")
+        for _ in range(20):
+            h.set_window_visible(False)
+            h.set_window_visible(True)
+        await shell.count_frames(1.0)
+        assert window.calls.count("read") == 4
+        h.set_window_visible(False)  # a later one starts over
+        h.set_window_visible(True)
+        await shell.count_frames(0.3)  # into the schedule's last pause
+        h.set_window_visible(False)
+        h.set_window_visible(True)  # and starts it again from the top
+        await shell.count_frames(1.4)
+        assert 4 + 7 <= window.calls.count("read") <= 4 + 8
+    finally:
+        await h.stop()
+
+
+def perf(fps: float, *, throttled: bool = False, clickable: bool | None = None) -> dict[str, Any]:
     return {
         "type": "perf",
         "key": "builtin/bars",
@@ -198,6 +329,7 @@ def perf(fps: float, *, throttled: bool = False) -> dict[str, Any]:
         "renderScale": 1.0,
         "dropped": 0,
         "throttled": throttled,
+        "clickable": throttled if clickable is None else clickable,
     }
 
 
@@ -221,6 +353,70 @@ async def test_a_capped_rate_the_shell_does_not_call_throttled_is_never_clicked(
     await shell.send(perf(30))  # Battery's 30 fps cap, or a non-active slot
     await asyncio.sleep(0.2)
     assert window.calls.count("click") == 0
+
+
+async def clicks_after(shell: Shell, window: FakeWindow, *messages: dict[str, Any]) -> int:
+    for msg in messages:
+        await shell.send(msg)
+    await asyncio.sleep(0.05)
+    return window.calls.count("click")
+
+
+UNTHROTTLE = {"type": "unthrottle", "key": "builtin/bars"}
+
+
+@pytest.mark.asyncio
+async def test_a_held_plugin_behind_a_panel_is_logged_throttled_and_clicked_once_uncovered(
+    host: Host, window: FakeWindow, http, caplog: pytest.LogCaptureFixture
+):
+    caplog.set_level("INFO", logger="tidalviz.host")
+    shell = await connect(host, http)
+    await shell.next_json("hello")
+    assert await clicks_after(shell, window, perf(30, throttled=True, clickable=False)) == 0
+    assert "builtin/bars throttled at 30 fps" in caplog.messages
+    assert await clicks_after(shell, window, perf(30, throttled=True, clickable=True)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_new_plugin_is_clicked_at_once_even_right_after_another_click(
+    host: Host, window: FakeWindow, http
+):
+    shell = await connect(host, http)
+    await shell.next_json("hello")
+    assert await clicks_after(shell, window, perf(30, throttled=True)) == 1
+    assert await clicks_after(shell, window, UNTHROTTLE) == 2
+    await asyncio.sleep(0.15)  # a second switch 200 ms after the first
+    assert await clicks_after(shell, window, UNTHROTTLE) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_burst_of_early_click_requests_makes_one_click(
+    host: Host, window: FakeWindow, http
+):
+    shell = await connect(host, http)
+    await shell.next_json("hello")
+    assert await clicks_after(shell, window, *[UNTHROTTLE] * 20) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_lost_early_click_does_not_delay_the_perf_path(
+    host: Host, window: FakeWindow, http
+):
+    shell = await connect(host, http)
+    await shell.next_json("hello")
+    assert await clicks_after(shell, window, UNTHROTTLE) == 1
+    assert await clicks_after(shell, window, perf(30, throttled=True)) == 2
+    assert await clicks_after(shell, window, perf(30, throttled=True)) == 2  # still every 2 s
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [{"type": "unthrottle"}, {"type": "unthrottle", "key": 1}])
+async def test_a_malformed_early_click_request_is_not_clicked(
+    host: Host, window: FakeWindow, http, bad: dict[str, Any]
+):
+    shell = await connect(host, http)
+    await shell.next_json("hello")
+    assert await clicks_after(shell, window, bad) == 0
 
 
 @pytest.mark.asyncio
