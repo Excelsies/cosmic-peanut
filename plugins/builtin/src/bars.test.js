@@ -42,6 +42,26 @@ function frame(s, f) {
   return [...s.log];
 }
 
+/**
+ * Whether two draw logs are certainly equal. `toEqual` on every frame took most of this file's
+ * time, so it runs only when this says no: it still decides, and prints the difference.
+ * @param {unknown} a @param {unknown} b @returns {boolean}
+ */
+function identical(a, b) {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== "object" || typeof b !== "object" || !a || !b) return false;
+  // Arrays, plain objects and data classes (the fake's gradients), not Maps, Sets or typed arrays.
+  const tag = Object.prototype.toString.call(a);
+  if (tag !== "[object Object]" && tag !== "[object Array]") return false;
+  if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+  if (Array.isArray(a) && a.length !== /** @type {unknown[]} */ (b).length) return false;
+  const keys = Object.keys(a);
+  return (
+    keys.length === Object.keys(b).length &&
+    keys.every((k) => k in b && identical(/** @type {any} */ (a)[k], /** @type {any} */ (b)[k]))
+  );
+}
+
 describe("bars", () => {
   it("skips a frame only when it would draw exactly what the canvas already shows", () => {
     const lazy = setup();
@@ -54,12 +74,12 @@ describe("bars", () => {
       eager.viz.params?.({});
       const want = frame(eager, f);
       const got = frame(lazy, f);
-      expect(want.length).toBeGreaterThan(0);
+      if (want.length === 0) expect(want.length, `frame ${f}`).toBeGreaterThan(0);
       if (got.length === 0) {
-        expect(want).toEqual(shown);
+        if (!identical(want, shown)) expect(want, `frame ${f}`).toEqual(shown);
         if (firstSkip < 0) firstSkip = f;
       } else {
-        expect(got).toEqual(want);
+        if (!identical(got, want)) expect(got, `frame ${f}`).toEqual(want);
         shown = got;
         lastDraw = f;
       }

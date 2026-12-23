@@ -14,6 +14,12 @@ from tools import desktop_entry as de
 
 REPO = Path(__file__).resolve().parent.parent
 
+# Only the tests that run a command: the MIME table, Exec quoting and the refusal run everywhere.
+linux_only = pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="tools.desktop_entry refuses to run off Linux (desktop entries, xdg-mime)",
+)
+
 
 FAKE_XDG_MIME = r"""\
 import os, sys
@@ -132,6 +138,7 @@ def test_the_table_has_the_names_shared_mime_info_reports_and_the_common_aliases
 # --- the entry ------------------------------------------------------------------------------------------------
 
 
+@linux_only
 def test_install_writes_a_valid_desktop_entry_that_runs_this_checkout_from_anywhere(
     sandbox, capsys: pytest.CaptureFixture[str]
 ):
@@ -154,6 +161,7 @@ def test_install_writes_a_valid_desktop_entry_that_runs_this_checkout_from_anywh
     assert "update-desktop-database" in Path(sandbox["_LOG"]).read_text()
 
 
+@linux_only
 def test_install_twice_leaves_the_same_file(sandbox, capsys: pytest.CaptureFixture[str]):
     run(sandbox, "install", capsys=capsys)
     first = entry_path(sandbox).read_bytes()
@@ -162,6 +170,7 @@ def test_install_twice_leaves_the_same_file(sandbox, capsys: pytest.CaptureFixtu
     assert len(list(entry_path(sandbox).parent.iterdir())) == 1  # no temp files left behind
 
 
+@linux_only
 def test_a_missing_update_desktop_database_is_not_an_error(
     sandbox, capsys: pytest.CaptureFixture[str]
 ):
@@ -169,6 +178,7 @@ def test_a_missing_update_desktop_database_is_not_an_error(
     assert run(sandbox, "install", capsys=capsys)[0] == 0 and entry_path(sandbox).exists()
 
 
+@linux_only
 def test_install_without_uv_says_so_and_writes_nothing(sandbox, capsys: pytest.CaptureFixture[str]):
     (Path(sandbox["PATH"]) / "uv").unlink()
     code, out = run(sandbox, "install", capsys=capsys)
@@ -198,6 +208,7 @@ def mimeapps(env: dict[str, str]) -> dict[str, str]:
     return de.explicit_defaults(env)
 
 
+@linux_only
 def test_set_default_backs_up_mimeapps_list_once_and_reports_each_change(
     sandbox, capsys: pytest.CaptureFixture[str]
 ):
@@ -217,6 +228,7 @@ def test_set_default_backs_up_mimeapps_list_once_and_reports_each_change(
     assert len(list(cfg.glob("mimeapps.list.bak-*"))) == 1
 
 
+@linux_only
 def test_the_decision_comes_from_mimeapps_list_not_from_what_xdg_mime_query_answers(
     sandbox, capsys: pytest.CaptureFixture[str]
 ):
@@ -230,6 +242,7 @@ def test_the_decision_comes_from_mimeapps_list_not_from_what_xdg_mime_query_answ
     assert mimeapps(sandbox)["audio/mpeg"] == "cosmic-peanut.desktop;"
 
 
+@linux_only
 def test_a_type_that_does_not_take_is_listed_and_the_exit_code_is_nonzero(
     sandbox, capsys: pytest.CaptureFixture[str]
 ):
@@ -239,6 +252,7 @@ def test_a_type_that_does_not_take_is_listed_and_the_exit_code_is_nonzero(
     assert code == 1 and "did not take" in out and "audio/mpeg" in out and "audio/flac" in out
 
 
+@linux_only
 def test_video_x_ms_asf_is_in_the_entry_but_only_set_with_include_asf(
     sandbox, capsys: pytest.CaptureFixture[str]
 ):
@@ -251,6 +265,7 @@ def test_video_x_ms_asf_is_in_the_entry_but_only_set_with_include_asf(
     assert code == 0 and mimeapps(sandbox)["video/x-ms-asf"] == "cosmic-peanut.desktop;"
 
 
+@linux_only
 def test_set_default_before_install_asks_for_install_first(
     sandbox, capsys: pytest.CaptureFixture[str]
 ):
@@ -259,6 +274,7 @@ def test_set_default_before_install_asks_for_install_first(
     assert mimeapps(sandbox) == {"audio/mpeg": "vlc.desktop;"}
 
 
+@linux_only
 def test_set_default_without_a_mimeapps_list_needs_no_backup(
     sandbox, capsys: pytest.CaptureFixture[str]
 ):
@@ -268,6 +284,7 @@ def test_set_default_without_a_mimeapps_list_needs_no_backup(
     assert code == 0 and "backup" not in out.lower()
 
 
+@linux_only
 def test_uninstall_removes_the_entry_and_only_prints_how_to_restore(
     sandbox, capsys: pytest.CaptureFixture[str]
 ):
@@ -282,6 +299,7 @@ def test_uninstall_removes_the_entry_and_only_prints_how_to_restore(
     assert run(sandbox, "uninstall", capsys=capsys)[0] == 0  # nothing left: still fine
 
 
+@linux_only
 def test_the_printed_restore_command_quotes_awkward_paths(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ):
@@ -298,6 +316,7 @@ def test_the_printed_restore_command_quotes_awkward_paths(
     assert f"cp '{cfg}/mimeapps.list.bak-20260101-000000' '{cfg}/mimeapps.list'" in out
 
 
+@linux_only
 def test_install_refuses_a_checkout_path_with_a_newline(
     sandbox, monkeypatch, capsys: pytest.CaptureFixture[str]
 ):
@@ -306,6 +325,7 @@ def test_install_refuses_a_checkout_path_with_a_newline(
     assert code == 1 and "newline" in out and not entry_path(sandbox).exists()
 
 
+@linux_only
 def test_status_shows_installed_exec_and_the_explicit_default_per_type(
     sandbox, capsys: pytest.CaptureFixture[str]
 ):
@@ -318,6 +338,7 @@ def test_status_shows_installed_exec_and_the_explicit_default_per_type(
     assert "audio/flac: (not chosen)" in out  # nothing explicit for it
 
 
+@linux_only
 def test_status_agrees_with_set_default_and_shows_what_is_only_registered(
     sandbox, capsys: pytest.CaptureFixture[str]
 ):
@@ -340,6 +361,7 @@ def desktop_list(env: dict[str, str], name: str, body: str) -> Path:
     return path
 
 
+@linux_only
 def test_a_desktop_specific_list_that_gives_a_type_to_another_player_is_warned_about_not_edited(
     sandbox, capsys: pytest.CaptureFixture[str]
 ):
@@ -357,6 +379,7 @@ def test_a_desktop_specific_list_that_gives_a_type_to_another_player_is_warned_a
     assert any(path.name in ln and "audio/flac" in ln for ln in status.splitlines())
 
 
+@linux_only
 def test_no_warning_without_a_conflicting_desktop_list(sandbox, capsys: pytest.CaptureFixture[str]):
     env = {**sandbox, "XDG_CURRENT_DESKTOP": "KDE"}
     run(env, "install", capsys=capsys)
