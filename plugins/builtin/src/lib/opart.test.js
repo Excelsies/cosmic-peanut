@@ -688,13 +688,20 @@ describe("createEmitters", () => {
       const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
       const pts = Array.from({ length: 300 }, () => [(rnd() * 2 - 1) * 1.8, rnd() * 2 - 1]).filter(([x, y]) => Math.hypot(x, y) > 0.8);
       let prev = pts.map(([x, y]) => opField(x, y, { ...base, emitters: em.data }));
+      // The fastest change of any point in any frame, asserted once per density: an `expect` per
+      // sample came close to the test timeout on a CI runner. A NaN is kept, so it still fails.
+      let worst = { rate: 0, frame: -1, x: 0, y: 0 };
       for (let f = 0; f < 60 * 16; f++) {
         if (f % 40 === 0) em.spawn(Math.cos(f) * 1.2, Math.sin(f) * 0.9, outline);
         em.step(1 / 60, freq, outline, true);
         const now = pts.map(([x, y]) => opField(x, y, { ...base, emitters: em.data }));
-        for (let i = 0; i < pts.length; i++) expect(Math.abs(now[i] - prev[i]) * freq * 60).toBeLessThanOrEqual(EMIT_RESERVE * 1.001);
+        for (let i = 0; i < pts.length; i++) {
+          const rate = Math.abs(now[i] - prev[i]) * freq * 60;
+          if (!(rate <= worst.rate) && !Number.isNaN(worst.rate)) worst = { rate, frame: f, x: pts[i][0], y: pts[i][1] };
+        }
         prev = now;
       }
+      expect(worst.rate, `freq ${freq}, frame ${worst.frame}, point (${worst.x}, ${worst.y})`).toBeLessThanOrEqual(EMIT_RESERVE * 1.001);
     }
   });
 });

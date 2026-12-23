@@ -1,6 +1,17 @@
 """Suite-wide safety: nothing in the tests may play to a real audio device."""
 
+import tempfile
+from pathlib import Path
+
 import pytest
+
+
+@pytest.fixture
+def short_dir():
+    """A temp dir short enough to hold a Unix socket path (104 bytes on macOS), which pytest's
+    ``tmp_path`` under macOS's ``/var/folders/...`` is not. ``/tmp`` is a symlink there."""
+    with tempfile.TemporaryDirectory(prefix="tv-", dir="/tmp") as d:
+        yield Path(d)
 
 
 def pytest_configure(config: pytest.Config) -> None:

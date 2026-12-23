@@ -20,10 +20,10 @@ from tidalviz.instance import (
 
 
 @pytest.fixture
-def env(tmp_path: Path) -> Env:
-    run = tmp_path / "run"
+def env(short_dir: Path) -> Env:
+    run = short_dir / "run"
     run.mkdir(mode=0o700)
-    return Env(runtime_dir=run, tmp_dir=tmp_path / "tmp", uid=os.getuid())
+    return Env(runtime_dir=run, tmp_dir=short_dir / "tmp", uid=os.getuid())
 
 
 class Collector:
@@ -76,6 +76,28 @@ def test_a_runtime_dir_too_long_for_a_socket_falls_back_to_tmp(tmp_path: Path):
     long_run = tmp_path.joinpath(*["r" * 40] * 4)
     env = Env(runtime_dir=long_run, tmp_dir=tmp_path / "t", uid=1)
     assert socket_path(tmp_path / "x", env).parent == tmp_path / "t" / "tidalviz-1"
+
+
+def test_the_socket_fits_under_the_default_macos_temp_dir(tmp_path: Path):
+    tmpdir = Path("/var/folders/q2/p1t6rgxj5fj32g1dc7dmd49r0000gn/T")  # macOS: no runtime dir
+    env = Env(runtime_dir=None, tmp_dir=tmpdir, uid=501)
+    path = socket_path(tmp_path / "x", env)
+    assert path.parent == tmpdir / "tidalviz-501"
+    assert len(os.fsencode(path)) < 104  # macOS's sun_path
+
+
+def test_hand_over_works_without_a_runtime_dir_under_a_symlinked_tmp(short_dir: Path):
+    (short_dir / "private").mkdir()
+    (short_dir / "tmp").symlink_to("private")  # macOS: /tmp -> private/tmp
+    env = Env(runtime_dir=None, tmp_dir=short_dir / "tmp", uid=os.getuid())
+    first = acquire(short_dir / "data", None, env)
+    assert first.listener is not None
+    seen = Collector()
+    first.listener.serve(seen)
+    second = acquire(short_dir / "data", [Path("/m/a.mp3")], env)
+    assert second.handed_over
+    assert seen.wait() and seen.got == [[Path("/m/a.mp3")]]
+    first.listener.close()
 
 
 # --- the first instance, a second launch -----------------------------------------------------------------
@@ -204,6 +226,8 @@ def good(path: Path) -> bytes:
         json.dumps({"v": 1, "paths": [f"/m/{i}" for i in range(MAX_PATHS + 1)]}).encode() + b"\n",
         b"x" * (MAX_MESSAGE_BYTES + 10),
     ],
+    # Short ids: by default a failure prints the payload, 1 MiB of it, and the CI log crawls.
+    ids=lambda p: repr(p[:40]),
 )
 def test_a_bad_message_is_refused_and_the_listener_carries_on(listening, payload: bytes):
     path, seen = listening

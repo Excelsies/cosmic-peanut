@@ -110,6 +110,20 @@ describe("createField", () => {
     const prev = Float32Array.from(field.rel);
     const prevFade = Float32Array.from(field.fade);
     let wraps = 0;
+    // Worst cases over every band in every frame, asserted once: some 750 000 `expect` calls
+    // took 2 s here and timed out on a CI runner. A NaN stays in a maximum, so it still fails.
+    /** @typedef {{ value: number, frame: number, band: number }} Worst */
+    /** Keep the larger of the two, and where it was. @param {Worst} w @param {number} value @param {number} frame @param {number} band */
+    const keep = (w, value, frame, band) => {
+      if (!(value <= w.value) && !Number.isNaN(w.value)) Object.assign(w, { value, frame, band });
+    };
+    /** @param {Worst} w */
+    const at = (w) => `frame ${w.frame}, band ${w.band}`;
+    const farthest = { value: 0, frame: -1, band: -1 };
+    const wrapError = { value: 0, frame: -1, band: -1 };
+    const fadeError = { value: 0, frame: -1, band: -1 };
+    let litWraps = 0;
+    let firstLitWrap = "";
     for (let f = 0; f < 1500; f++) {
       const yaw = (0.4 * f) / 60;
       const step = [Math.sin(yaw) * 0.4, 0.1 * Math.sin(f / 90), -Math.cos(yaw) * 0.4];
@@ -119,24 +133,28 @@ describe("createField", () => {
         let jumped = false;
         for (let d = 0; d < 3; d++) {
           const r = field.rel[k * 3 + d];
-          expect(Math.abs(r)).toBeLessThanOrEqual(BOX * fog + 1e-4);
+          keep(farthest, Math.abs(r), f, k);
           const moved = r - prev[k * 3 + d] + step[d]; // 0, or ±S on a wrap
           if (Math.abs(moved) > 1e-3) {
-            expect(Math.abs(Math.abs(moved) - S)).toBeLessThan(1e-3);
+            keep(wrapError, Math.abs(Math.abs(moved) - S), f, k);
             jumped = true;
           }
           prev[k * 3 + d] = r;
         }
         if (jumped) {
           wraps++;
-          expect(prevFade[k]).toBe(0);
-          expect(field.fade[k]).toBe(0);
+          if ((prevFade[k] !== 0 || field.fade[k] !== 0) && litWraps++ === 0) firstLitWrap = `frame ${f}, band ${k}`;
         }
-        const r = field.rel.subarray(k * 3, k * 3 + 3);
-        expect(field.fade[k]).toBeCloseTo(bandFade(Math.hypot(...r), reach * field.layout.scale[k], fog), 5);
+        const d = Math.hypot(field.rel[k * 3], field.rel[k * 3 + 1], field.rel[k * 3 + 2]);
+        const want = bandFade(d, reach * field.layout.scale[k], fog);
+        keep(fadeError, Math.abs(field.fade[k] - want), f, k);
         prevFade[k] = field.fade[k];
       }
     }
+    expect(farthest.value, at(farthest)).toBeLessThanOrEqual(BOX * fog + 1e-4);
+    expect(wrapError.value, at(wrapError)).toBeLessThan(1e-3);
+    expect(litWraps, `first at ${firstLitWrap}`).toBe(0);
+    expect(fadeError.value, at(fadeError)).toBeLessThan(5e-6);
     expect(wraps).toBeGreaterThan(100);
   });
 

@@ -118,17 +118,17 @@ def test_files_select_the_player_for_this_launch_when_it_can_run(monkeypatch: py
 
 
 def test_a_second_launch_hands_its_files_to_the_running_instance_and_exits_without_a_window(
-    tmp_path: Path,
+    tmp_path: Path, short_dir: Path
 ):
     import threading
     import time
 
     from tidalviz.instance import Env, acquire
 
-    run = tmp_path / "run"
+    run = short_dir / "run"
     run.mkdir(mode=0o700)
     data = tmp_path / "data"
-    first = acquire(data, None, Env(run, tmp_path / "t", os.getuid()))
+    first = acquire(data, None, Env(run, short_dir / "t", os.getuid()))
     assert first.listener is not None
     got: list[list[Path]] = []
     first.listener.serve(got.append)
