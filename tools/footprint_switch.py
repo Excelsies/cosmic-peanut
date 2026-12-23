@@ -1,28 +1,39 @@
 """Per-transition timeline of visualizer switches, from a `tools/footprint_probe.js` dump.
 
 All inputs are epoch milliseconds (the probe's clock). `analyze` returns one dict per
-``switch_request`` mark: when each stage happened after the request, the rAF gaps of the old and
-new iframe in the windows that matter, the new plugin's `perf` messages and canvas sizes.
+``switch_request`` mark: when each stage happened after the request; for the load, crossfade and
+teardown windows, the worst gap and the missed frames of the shell's animation frames and of the
+old and new plugin's draw calls; the new plugin's draw rate in 250 ms steps after ready; its
+`perf` messages and canvas sizes.
+
+Each stream is measured against its own cadence (``cadence_ms``): the shell and the outgoing
+plugin over the 3 s before the request, the new plugin over its draws after ready (medians; with
+fewer than 10 intervals its cadence is unknown, `missed` None and `missed_unknown` says why). A
+window clips the intervals that cross its edges, and a stream that should still be drawing (the
+shell; the old plugin until the crossfade ends; the new one after its first draw) is counted to the
+window's end even if it never drew again. No window reaches past the next request, so one switch
+is never charged with the next one's stall. ``run_settled_fps`` (median over the switches) and
+``settled_vs_run`` show a plugin that is slow all the time, which its own cadence cannot.
+``may_skip_frames`` names the plugins of the row that skip unchanged frames by design: a gap in
+their draws need not be a stall. `click_ms` is when the new iframe received the host's click
+(``click_received``).
 """
 
 import itertools
+import statistics
 from collections.abc import Sequence
 from typing import Any
 
-GAP_MS = 25.0
-LIFT_MS = 20.0
+STEADY_MS = 3000.0
+# The new plugin's cadence comes from its own draws: a few of them before a stall would set it to
+# the stall itself, and read "missed: 0".
+MIN_NEW_INTERVALS = 10
 CROSSFADE_MS = 1500.0
-
-
-def gaps(ts: Sequence[float], start: float, end: float) -> dict[str, float]:
-    """Largest gap, summed gaps over 25 ms, and their count, between rAF stamps inside [start, end]."""
-    inside = [t for t in ts if start <= t <= end]
-    over = [b - a for a, b in itertools.pairwise(inside) if b - a > GAP_MS]
-    return {
-        "max_gap_ms": max((b - a for a, b in itertools.pairwise(inside)), default=0.0),
-        "sum_over_25_ms": sum(over),
-        "n_over_25": len(over),
-    }
+REMOVAL_TAIL_MS = 500.0  # teardown lasts to this long after the old iframe is removed
+BUCKET_MS = 250.0
+SETTLED_BUCKETS = 8  # the settled rate is the mean over the last 2 s before the next request
+FLUSH_MS = 500.0  # the probe posts its stamps this often: newer ones may not be in the dump
+MAY_SKIP_FRAMES = ("Bars", "Marbling")  # no draw when the picture would not change (NOTES.md)
 
 
 def _first(
@@ -38,31 +49,67 @@ def _all(events: Sequence[Sequence[Any]], name: str) -> list[Sequence[Any]]:
     return [e for e in events if e[1] == name]
 
 
-def throttle_lift(raf: Sequence[float], after: float) -> float | None:
-    """Time of the frame that completes the first three consecutive rAF intervals under 20 ms."""
-    run = 0
-    prev: float | None = None
-    for t in raf:
-        if t < after:
-            continue
-        if prev is not None:
-            run = run + 1 if t - prev < LIFT_MS else 0
-            if run >= 3:
-                return t
-        prev = t
-    return None
-
-
-def _win(
-    nxt: float, frame: dict[str, Any] | None, a: float | None, b: float | None
-) -> dict[str, float] | None:
-    if frame is None or a is None or b is None:
-        return None
-    return gaps(frame["raf"], a, min(b, nxt))
-
-
 def _rel(t: float | None, t0: float) -> float | None:
     return None if t is None else t - t0
+
+
+def gap_stats(
+    ts: Sequence[float],
+    start: float,
+    end: float,
+    cadence: float | None,
+    drawing_until: float | None = None,
+) -> dict[str, float | None] | None:
+    """Longest stretch without a frame and frames missed in [start, end), from the stamps `ts`.
+
+    With `drawing_until` the stream was expected to go on until then, so the time since its last
+    stamp counts too. An interval of n cadences misses the frames due at 1 .. n-1 of them; each is
+    counted in the window it was due in. None when no interval reaches into the window.
+    """
+    if drawing_until is not None and ts and ts[-1] < drawing_until:
+        ts = [*ts, drawing_until]
+    longest, missed, seen = 0.0, 0, False
+    for a, b in itertools.pairwise(ts):
+        clipped = min(b, end) - max(a, start)
+        if clipped <= 0:
+            continue
+        seen, longest = True, max(longest, clipped)
+        if cadence:
+            due = range(1, int((b - a) / cadence + 0.5))
+            missed += sum(start <= a + k * cadence < end for k in due)
+    if not seen:
+        return None
+    return {"max_gap_ms": longest, "missed": missed if cadence else None}
+
+
+def fps_buckets(draws: Sequence[float], start: float, end: float) -> list[float]:
+    """Draws per second in each whole 250 ms step of [start, end)."""
+    counts = [0] * max(0, int((end - start) // BUCKET_MS))
+    for t in draws:
+        i = int((t - start) // BUCKET_MS)
+        if 0 <= i < len(counts):
+            counts[i] += 1
+    return [c * 1000 / BUCKET_MS for c in counts]
+
+
+def settled_and_reached(fps: Sequence[float]) -> tuple[float | None, float | None]:
+    """The settled rate, and the start of the first step (ms after ready) at 90 % of it or more."""
+    if len(fps) < SETTLED_BUCKETS:
+        return None, None
+    settled = statistics.fmean(fps[-SETTLED_BUCKETS:])
+    if not settled:
+        return settled, None
+    return settled, next(i * BUCKET_MS for i, f in enumerate(fps) if f >= 0.9 * settled)
+
+
+def _intervals(ts: Sequence[float], start: float, end: float) -> list[float]:
+    return [b - a for a, b in itertools.pairwise(ts) if a >= start and b <= end]
+
+
+def _cadence(ts: Sequence[float], start: float, end: float, needed: int = 1) -> float | None:
+    """Median interval between the stamps inside [start, end]; None with fewer than `needed`."""
+    inside = _intervals(ts, start, end)
+    return statistics.median(inside) if len(inside) >= needed else None
 
 
 def analyze(dump: dict[str, Any]) -> list[dict[str, Any]]:
@@ -71,9 +118,9 @@ def analyze(dump: dict[str, Any]) -> list[dict[str, Any]]:
         (f for f in dump["frames"].values() if _first(f["ev"], "doc_start") is not None),
         key=lambda f: _first(f["ev"], "doc_start") or 0.0,
     )
-    top_raf: list[float] = dump.get("raf") or []
+    shell: list[float] = dump.get("raf") or []
     reqs = _all(top, "switch_request")
-    out: list[dict[str, Any]] = []
+    switches: list[tuple[float, float, Any, dict[str, Any] | None, dict[str, Any] | None]] = []
     for i, req in enumerate(reqs):
         t0 = float(req[0])
         nxt = float(reqs[i + 1][0]) if i + 1 < len(reqs) else float("inf")
@@ -83,45 +130,81 @@ def analyze(dump: dict[str, Any]) -> list[dict[str, Any]]:
         )
         ready_before = [f for f in frames if (_first(f["ev"], "port_ready") or float("inf")) < t0]
         old = ready_before[-1] if ready_before else None
+        switches.append((t0, nxt, req[2], old, new))
+
+    out: list[dict[str, Any]] = []
+    for t0, nxt, label, old, new in switches:
         nev = new["ev"] if new else []
         t_ready = _first(nev, "port_ready")
         t_removed = _first(top, "iframe_removed", after=t0)
-        t_click = _first(nev, "click_received")
-        t_lift = throttle_lift(new["raf"], t0) if new else None
+        old_draws: list[float] = (old or {}).get("draws") or []
+        new_draws: list[float] = (new or {}).get("draws") or []
+        context_ms = [e[2]["ms"] for e in _all(nev, "getContext")]
 
-        ready = t_ready if t_ready is not None else t0
+        bounds: dict[str, tuple[float, float] | None] = dict.fromkeys(
+            ("load", "crossfade", "teardown")
+        )
+        if t_ready is not None:
+            bounds["load"] = (t0, t_ready)
+            bounds["crossfade"] = (t_ready, t_ready + CROSSFADE_MS)
+            if t_removed is not None:
+                bounds["teardown"] = (t_ready + CROSSFADE_MS, t_removed + REMOVAL_TAIL_MS)
+        horizon = min(nxt, dump["now"] - FLUSH_MS)
+        cadence = {
+            "shell": _cadence(shell, t0 - STEADY_MS, t0),
+            "old": _cadence(old_draws, t0 - STEADY_MS, t0),
+            "new": None
+            if t_ready is None
+            else _cadence(new_draws, t_ready, horizon, MIN_NEW_INTERVALS),
+        }
+        # who draws, and until when it is expected to
+        old_until = horizon
+        if t_ready is not None:
+            old_until = min(t_ready + CROSSFADE_MS, t_removed or horizon, horizon)
+        streams = {
+            "shell": (shell, horizon),
+            "old": (old_draws, old_until),
+            "new": (new_draws, horizon),
+        }
+        windows: dict[str, Any] = dict.fromkeys(bounds)
+        for name, b in bounds.items():
+            if b is not None and new_draws:
+                windows[name] = {
+                    who: gap_stats(ts, b[0], min(b[1], nxt), cadence[who], until)
+                    for who, (ts, until) in streams.items()
+                }
+                new_stats = windows[name]["new"]
+                if t_ready is not None and new_stats is not None and cadence["new"] is None:
+                    n = len(_intervals(new_draws, t_ready, horizon))
+                    new_stats["missed_unknown"] = (
+                        f"{n} intervals after ready, {MIN_NEW_INTERVALS} needed for a cadence"
+                    )
+
+        fps: list[float] = []
+        if t_ready is not None and new_draws:
+            fps = fps_buckets(new_draws, t_ready, horizon)
+        settled, reached = settled_and_reached(fps)
+
         out.append(
             {
-                "label": req[2],
+                "label": label,
                 "request_epoch_ms": t0,
                 "iframe_added_ms": _rel(_first(top, "iframe_added", after=t0), t0),
+                "doc_start_ms": _rel(_first(nev, "doc_start"), t0),
                 "load_ms": _rel(_first(nev, "load"), t0),
                 "getContext_ms": _rel(_first(nev, "getContext"), t0),
+                "getContext_cost_ms": sum(context_ms) if context_ms else None,
                 "first_draw_ms": _rel(_first(nev, "first_draw"), t0),
                 "ready_ms": _rel(t_ready, t0),
-                "click_ms": _rel(t_click, t0),
-                "throttle_lifted_ms": _rel(t_lift, t0),
+                "click_ms": _rel(_first(nev, "click_received"), t0),
                 "old_removed_ms": _rel(t_removed, t0),
-                "windows": {
-                    "request_to_ready_old": _win(nxt, old, t0, t_ready if t_ready else nxt),
-                    "ready_to_plus_1500_old": _win(nxt, old, ready, ready + CROSSFADE_MS),
-                    "ready_to_plus_1500_new": _win(nxt, new, ready, ready + CROSSFADE_MS),
-                    "removal_pm_300_new": _win(
-                        nxt,
-                        new,
-                        None if t_removed is None else t_removed - 300,
-                        None if t_removed is None else t_removed + 300,
-                    ),
-                    "removal_pm_300_top": _win(
-                        nxt,
-                        {"raf": top_raf} if top_raf else None,
-                        None if t_removed is None else t_removed - 300,
-                        None if t_removed is None else t_removed + 300,
-                    ),
-                    "next_5s_new": _win(
-                        nxt, new, t_removed, None if t_removed is None else t_removed + 5000
-                    ),
-                },
+                "cadence_ms": cadence,
+                "may_skip_frames": [n for n in str(label).split("->") if n in MAY_SKIP_FRAMES],
+                "new_draws": len(new_draws),
+                "windows": windows,
+                "fps_250ms": fps,
+                "settled_fps": settled,
+                "to_90pct_ms": reached,
                 "perf": [{"ms": e[0] - t0, **(e[2] or {})} for e in _all(nev, "perf")],
                 "canvas_sizes": [
                     {"ms": e[0] - t0, **(e[2] or {})} for e in _all(nev, "canvas_size")
@@ -129,6 +212,27 @@ def analyze(dump: dict[str, Any]) -> list[dict[str, Any]]:
                 "gl": new.get("gl") if new else None,
             }
         )
+    rates = [row["settled_fps"] for row in out if row["settled_fps"]]
+    run_fps = statistics.median(rates) if rates else None
+    for row in out:
+        settled = row["settled_fps"]
+        row["run_settled_fps"] = run_fps
+        row["settled_vs_run"] = None if settled is None or not run_fps else settled / run_fps
+    return out
+
+
+def switch_problems(transitions: Sequence[dict[str, Any]], planned: Sequence[str]) -> list[str]:
+    """Why the switch data is not that of the planned run: without this, a switch that never
+    happened or a plugin that never drew reads as one without stalls."""
+    seen = [str(row["label"]) for row in transitions]
+    if seen != list(planned):
+        return [f"{len(seen)} transitions {seen} do not match the planned {list(planned)}"]
+    out: list[str] = []
+    for row in transitions:
+        if row["ready_ms"] is None:
+            out.append(f"{row['label']}: the new plugin never became ready")
+        elif not row["new_draws"]:
+            out.append(f"{row['label']}: the new plugin never drew")
     return out
 
 

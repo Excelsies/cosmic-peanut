@@ -18,7 +18,9 @@ Every run starts its own app instance on an isolated data dir (``--home``, and X
 state and cache dirs under the run's work dir), finds the whole process tree (host, WebKit web and
 network processes, helpers), samples it, stops it and writes one JSON artifact under
 ``.tmp/perf/``. **Windows are hidden by default** (``special:cpperf``, never shown). A visible run
-needs ``--allow-visible --monitor NAME`` and uses a workspace of our own (see footprint_hypr.py).
+needs ``--allow-visible --monitor NAME``: the window goes to the workspace that monitor already
+shows, which must be empty, at ``--size WxH`` or ``--size full`` (default 1280x720); nothing is
+switched and the window never takes focus (see footprint_hypr.py).
 One run at a time (a lock on ``.tmp/perf/.lock``); SIGTERM/SIGHUP stop the app before exiting.
 A run that fails, is partial, leaves processes behind or disturbs our window's placement is
 written with ``error`` / ``leftover_pids`` / ``undisturbed: false`` and **no summary**;
@@ -71,7 +73,6 @@ def options_from_args(args: argparse.Namespace, label: str) -> Options:
         probe=True if args.probe else None,
         tracemalloc=args.tracemalloc,
         blank_page=args.blank_page,
-        visible=args.allow_visible,
         skip_actions=set(args.skip_action),
     )
 
@@ -96,27 +97,29 @@ def cmd_run(args: argparse.Namespace) -> int:
         raise SystemExit(
             f"{refused} only mean something with a visible window: --allow-visible --monitor NAME"
         )
+    if args.size and not args.allow_visible:
+        raise SystemExit("--size is for visible runs (--allow-visible --monitor NAME)")
     PERF.mkdir(parents=True, exist_ok=True)
     try:
         with life.RunLock(PERF / ".lock"), life.interrupts_raise():
-            session = hypr.Visible(args.monitor) if args.allow_visible else None
-            try:
-                if session:
-                    session.__enter__()
-                for rep in range(args.repeat):
-                    for n in names:
-                        sc = table[n]
-                        if args.seed:
-                            sc = dataclasses.replace(sc, seed={**sc.seed, **json.loads(args.seed)})
-                        label = args.label + (f"r{rep + 1}" if args.repeat > 1 else "")
-                        opt = options_from_args(args, label)
-                        _, ok = run_scenario(sc, opt)
-                        if not ok:
-                            print(f"stopping: {n} did not produce a valid run", file=sys.stderr)
-                            return 1
-            finally:
-                if session:
-                    session.__exit__()
+            spot = None
+            if args.allow_visible:
+                try:
+                    spot = hypr.visible_spot(args.monitor, args.size or "1280x720")
+                except (ValueError, RuntimeError) as e:
+                    print(f"refusing: {e}", file=sys.stderr)
+                    return 2
+            for rep in range(args.repeat):
+                for n in names:
+                    sc = table[n]
+                    if args.seed:
+                        sc = dataclasses.replace(sc, seed={**sc.seed, **json.loads(args.seed)})
+                    label = args.label + (f"r{rep + 1}" if args.repeat > 1 else "")
+                    opt = dataclasses.replace(options_from_args(args, label), spot=spot)
+                    _, ok = run_scenario(sc, opt)
+                    if not ok:
+                        print(f"stopping: {n} did not produce a valid run", file=sys.stderr)
+                        return 1
     except life.LockHeld as e:
         print(e, file=sys.stderr)
         return 3
@@ -187,6 +190,7 @@ def main(argv: list[str] | None = None) -> int:
             "--allow-visible", action="store_true", help="show the window (needs --monitor)"
         )
         r.add_argument("--monitor", help="monitor for a visible run (no default)")
+        r.add_argument("--size", help="visible window: WxH or full (logical pixels; 1280x720)")
         r.add_argument("--probe", action="store_true", help="inject the timeline probe")
         r.add_argument("--tracemalloc", action="store_true")
         r.add_argument(

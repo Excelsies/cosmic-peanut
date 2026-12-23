@@ -14,16 +14,21 @@ What perturbs the measurement (all of it only exists when the option is given or
   `RequestHandler.log_access`, `settings.atomic_write_json` and `GtkWindow.click_plugin` with thin
   timing wrappers, and runs a control server thread (a few idle wakeups);
 - ``--probe`` hooks `HTMLCanvasElement.getContext` and its width/height setters, WebGL compile/link
-  calls, `MessagePort.postMessage`, `WebSocket`, `Element.setAttribute`, runs an extra
+  calls, every WebGL and 2D draw call (a timestamp once per animation frame), `MessagePort.postMessage`, `WebSocket`, `Element.setAttribute`, runs an extra
   requestAnimationFrame loop in every frame and posts a batch to the shell every 500 ms;
 - the `host_stats` logs are bounded (`BoundedLog`), so a long run cannot grow them without limit;
+- with ``--harness`` (always, under the harness) one more thread in the host, waking once a second;
 - the harness reads `smaps` of every process every 5-30 s, which takes the target's mmap lock briefly;
 - ``--tracemalloc`` slows Python and raises host memory by tens of MB;
 - ``--allow-ptrace`` (prctl PR_SET_PTRACER_ANY) lets any process of this user attach: off by default.
 
+With ``--harness`` a watchdog thread ends the process when the harness that started it is gone, or
+after ``--max-seconds`` (``footprint_life.watch_harness``).
+
 The control socket (``DIR/ctl.sock``, one JSON object per line) answers: ``{"cmd": "marks"}``,
-``{"cmd": "js", "code": "..."}`` (evaluated in the shell page), ``{"cmd": "key", "key": "n"}``
-(a synthetic keydown on the shell) and ``{"cmd": "quit"}``.
+``{"cmd": "js", "code": "..."}`` (evaluated in the shell page, result as a string),
+``{"cmd": "key", "key": "n"}`` (a synthetic keydown on the shell) and ``{"cmd": "quit"}``. Both go
+through WebKit's ``evaluate_javascript``, which the shell's CSP does not apply to (GTK only).
 """
 
 import argparse
@@ -38,6 +43,8 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+
+from tools import footprint_life as life
 
 PR_SET_PTRACER, PR_SET_PTRACER_ANY = 0x59616D61, -1
 
@@ -141,6 +148,48 @@ def allow_ptrace() -> None:  # opt-in: ``--allow-ptrace``
         ctypes.CDLL(None).prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0)
 
 
+def run_js(view: Any, code: str, timeout: float = 45.0) -> str:
+    """Evaluate `code` in `view` from any thread but the GTK one; the result as a string.
+
+    WebKit's own `evaluate_javascript` is not subject to the page's CSP. pywebview's
+    `evaluate_js` wraps the code in `eval()`, which the shell's CSP refuses.
+    """
+    from gi.repository import GLib  # type: ignore[import-not-found]
+
+    done = threading.Event()
+    values: list[str] = []
+    errors: list[Exception] = []
+
+    def finished(source: Any, result: Any, _data: Any) -> None:
+        try:
+            values.append(source.evaluate_javascript_finish(result).to_string())
+        except Exception as e:  # handed to the caller's thread
+            errors.append(e)
+        done.set()
+
+    def start() -> bool:
+        try:
+            view.evaluate_javascript(code, -1, None, None, None, finished, None)
+        except Exception as e:
+            errors.append(e)
+            done.set()
+        return False  # run once
+
+    GLib.idle_add(start)
+    if not done.wait(timeout):
+        raise TimeoutError(f"evaluate_javascript gave no result in {timeout:g} s")
+    if errors:
+        raise RuntimeError(f"evaluate_javascript: {errors[0]}")
+    return values[0]
+
+
+def shell_js(code: str) -> str:
+    """`run_js` in the app window's web view."""
+    from webview.platforms import gtk  # type: ignore[import-untyped]
+
+    return run_js(gtk.BrowserView.instances[_win.uid].webview, code)
+
+
 def handle(req: dict[str, Any]) -> Any:
     cmd = req.get("cmd")
     if cmd == "marks":
@@ -150,10 +199,10 @@ def handle(req: dict[str, Any]) -> Any:
     if cmd == "host_stats":
         return {**host_stats, "dropped": {k: v.dropped for k, v in host_stats.items()}}
     if cmd == "js":
-        return _win.evaluate_js(req["code"])
+        return shell_js(req["code"])
     if cmd == "key":
         key = json.dumps(req["key"])
-        return _win.evaluate_js(
+        return shell_js(
             "document.body.dispatchEvent(new KeyboardEvent('keydown',"
             f"{{key:{key},bubbles:true,cancelable:true}})); 1"
         )
@@ -337,11 +386,17 @@ def main(argv: list[str]) -> None:
         "--cgroup", type=Path, help="move this process into that (existing) cgroup first"
     )
     ap.add_argument("--allow-ptrace", action="store_true", help="PR_SET_PTRACER_ANY (for py-spy)")
+    ap.add_argument(
+        "--harness", type=int, nargs=2, metavar=("PID", "START"), help="exit when it is gone"
+    )
+    ap.add_argument("--max-seconds", type=float, default=3600.0, help="with --harness: exit then")
     ap.add_argument("--cache-model", help="WebKit cache model: document_viewer, web_browser, ...")
     ap.add_argument("--webkit-setting", action="append", default=[], metavar="NAME=VALUE")
     ap.add_argument("app_args", nargs="*")
     args = ap.parse_args(argv)
     mark("launcher_start")
+    if args.harness:  # first, so that a launch that hangs is covered too
+        life.watch_harness(*args.harness, args.max_seconds, lambda: _win and _win.destroy())
     if args.cgroup:  # before WebKit spawns anything, so its processes inherit the cgroup
         (args.cgroup / "cgroup.procs").write_text(str(os.getpid()))
     if args.allow_ptrace:

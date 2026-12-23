@@ -1,8 +1,10 @@
 """One scenario run: start the app, drive the sampling loop, stop everything, write the artifact.
 
-`Run.execute()` never leaves the app (or its cgroup) behind. A run that fails, is partial (its
-plan did not fully execute), leaves processes or its cgroup behind, or disturbs our window's
-placement is written with the reason and **no summary**.
+`Run.execute()` never leaves the app (or its cgroup) behind. A visible run is checked before the
+window is started and on every tick, and aborted once its monitor is no longer ours to use
+(footprint_hypr.spot_problem). A run that fails, is partial (its plan did not fully execute), leaves
+processes or its cgroup behind, or disturbs our window's placement is written with the reason and
+**no summary**.
 """
 
 import dataclasses
@@ -31,10 +33,13 @@ from tools import footprint_zero as fz
 PERF = scn.PERF
 SCHEMA = fr.SCHEMA
 SEED_SETTINGS = {"photosensitivityNoticeSeen": True}
+LAUNCH_GRACE_S = 5.0  # after an aborted launch, how long the app may still take to appear
+LIFETIME_SLACK_S = 300.0  # the app's maximum lifetime beyond the sampled time (load, collect)
 PROBE_LIMITS = [
     "rAF stamps of an iframe removed before its 500 ms flush are lost for the last <= 500 ms "
     "(a best-effort flush runs on pagehide)",
-    "rAF gaps are a main-thread stall proxy, not presented-frame times",
+    "rAF gaps and draw-call stamps are main-thread times, not presented-frame times",
+    "if that flush fails, the old plugin's last <= 500 ms read as missed frames",
 ]
 REGIME_NOTE = (
     "swap traffic of our own cgroup reclaim is left out of the swapping flag: the system-wide page "
@@ -53,7 +58,7 @@ class Options:
     probe: bool | None = None
     tracemalloc: bool = False
     blank_page: str | None = None
-    visible: bool = False  # only with --allow-visible (the caller holds the Visible session)
+    spot: hypr.Spot | None = None  # where a visible run goes; None is hidden
     skip_actions: set[str] = dataclasses.field(default_factory=set)
     interval: float = 1.0
     cache: Path | None = None
@@ -67,11 +72,13 @@ class Run:
         self.probe = sc.probe if opt.probe is None else opt.probe
         self.total = opt.seconds if opt.seconds is not None else sc.seconds
         self.plan = scn.without_kinds(sc.plan() if sc.plan else [], opt.skip_actions)
-        self.ws = hypr.OWN_WORKSPACE if opt.visible else hypr.HIDDEN_WORKSPACE
-        self.ws_name = hypr.OWN_NAME if opt.visible else hypr.HIDDEN_WORKSPACE
+        self.ws = opt.spot.target if opt.spot else hypr.HIDDEN_WORKSPACE
+        self.ws_name = opt.spot.workspace if opt.spot else hypr.HIDDEN_WORKSPACE
+        self.size = opt.spot.size if opt.spot else hypr.DEFAULT_SIZE
         self.sampler: fsam.TreeSampler | None = None
         self.ctl: launch.Ctl | None = None
         self.pid = 0
+        self.launched = False  # the compositor was asked to start the app
         self.cgroup: Path | None = None
         self.err: str | None = None
         self.interrupted: BaseException | None = None
@@ -123,13 +130,45 @@ class Run:
                 str(self.cgroup),
                 "--allow-ptrace",
             ]  # ptrace: zero scan
+        me = os.getpid()
+        launcher = [
+            *launcher,
+            "--harness",
+            str(me),
+            str(life.start_time(me)),
+            "--max-seconds",
+            str(self.total + LIFETIME_SLACK_S),
+        ]
         cmd = launch.build_command(self.run_dir, args, environ, self.probe, launcher)
-        hypr.exec_on_workspace(cmd, self.ws)
+        self._check_spot()  # the last look before a window appears
+        self.launched = True
+        hypr.exec_on_workspace(cmd, self.ws, size=self.size)
         ports = self.run_dir / "ctl" / "ports.json"
-        self.pid = int(launch.wait_for(lambda: launch.read_json(ports), 60, "host start")["pid"])
+
+        def started() -> Any:
+            self._check_spot()
+            return launch.read_json(ports)
+
+        self.pid = int(launch.wait_for(started, 60, "host start")["pid"])
         self.sampler = fsam.TreeSampler(self.pid)
         self.ctl = launch.Ctl(self.run_dir / "ctl" / "ctl.sock")
-        launch.wait_for(lambda: (self.run_dir / "ctl" / "ctl.sock").exists(), 30, "control socket")
+
+        def listening() -> bool:
+            self._check_spot()
+            return (self.run_dir / "ctl" / "ctl.sock").exists()
+
+        launch.wait_for(listening, 30, "control socket")
+
+    def _check_spot(self) -> None:
+        """Abort a visible run once its monitor is no longer ours to use."""
+        if self.opt.spot is None:
+            return
+        marker = str(self.run_dir)
+        problem = hypr.spot_problem(
+            self.opt.spot, lambda pid: life.has_env(pid, launch.RUN_DIR_VAR, marker)
+        )
+        if problem:
+            raise RuntimeError(f"visible run aborted: {problem}")
 
     def _do_action(self, kind: str, arg: Any) -> dict[str, Any]:
         """Run one planned action; extra fields for its event."""
@@ -159,6 +198,7 @@ class Run:
 
         def tick(now: float) -> None:
             assert self.sampler is not None
+            self._check_spot()
             if now >= snap_state["classes"]:
                 snap_state["classes"] = now + (5.0 if now < 20 else 30.0)
                 self._snapshot_classes(now)
@@ -225,17 +265,21 @@ class Run:
     def _collect(self) -> None:
         assert self.ctl is not None and self.drive is not None
         ctl = self.ctl
-        self.marks = ctl.call(cmd="marks")
-        self.host_stats = ctl.call(cmd="host_stats")
+
+        def ask(**req: Any) -> Any:
+            out = ctl.call(**req)
+            self._check_spot()  # a visible run is disturbed until its last answer
+            return out
+
+        self.marks = ask(cmd="marks")
+        self.host_stats = ask(cmd="host_stats")
         ran_select = any(e["label"] in ("select", "next") for e in self.drive.events)
         if not self.opt.blank_page:
             missing = fsw.unfired(self.host_stats, ran_select)
             if missing:
                 raise RuntimeError(f"host wrappers never fired: {missing} (renamed call site?)")
         if self.probe:
-            self.probe_dump = json.loads(
-                ctl.call(cmd="js", code="JSON.stringify(window.__fp.dump())")
-            )
+            self.probe_dump = json.loads(ask(cmd="js", code="JSON.stringify(window.__fp.dump())"))
             self.transitions = fsw.analyze(self.probe_dump)
             for i, tr in enumerate(self.transitions):
                 nxt = (
@@ -244,14 +288,23 @@ class Run:
                     else float("inf")
                 )
                 tr["host"] = fsw.host_counts(self.host_stats, tr["request_epoch_ms"], nxt)
-        self.inspected = ctl.call(cmd="modules")
+        self.inspected = ask(cmd="modules")
         if self.opt.tracemalloc:
-            self.probe_dump = {"tracemalloc": ctl.call(cmd="tracemalloc")}
+            self.probe_dump = {**(self.probe_dump or {}), "tracemalloc": ask(cmd="tracemalloc")}
+        if self.probe and self.opt.spot:  # hidden plugins render nothing, so never become ready
+            planned = [str(arg) for _t, kind, arg in self.plan if kind == "next"]
+            problems = fsw.switch_problems(self.transitions, planned) if planned else []
+            if problems:
+                raise RuntimeError(f"switch data incomplete: {'; '.join(problems)}")
 
     def _stop(self) -> list[int]:
         seen = self.sampler.seen if self.sampler else {}
         leftover = life.stop_tree(
-            self.pid, seen, self.ctl, env_marker=(launch.RUN_DIR_VAR, str(self.run_dir))
+            self.pid,
+            seen,
+            self.ctl,
+            env_marker=(launch.RUN_DIR_VAR, str(self.run_dir)),
+            appear_within=LAUNCH_GRACE_S if self.launched and not self.pid else 0.0,
         )
         if self.cgroup is not None:
             if leftover:  # only processes of the cgroup we created can be affected
@@ -297,7 +350,10 @@ class Run:
             print("RUN FAILED:", self.err, file=sys.stderr)
         finally:
             gpu_stop.set()
-            leftover = self._stop()
+            with life.interrupts_deferred() as late:
+                leftover = self._stop()
+        if late and self.interrupted is None:
+            self.interrupted = life.Interrupted(late[0])
         if leftover:
             self.err = (
                 self.err + "; " if self.err else ""
@@ -343,7 +399,7 @@ class Run:
             "description": sc.desc,
             "label": opt.label,
             "probe": self.probe,
-            "placement": "visible" if opt.visible else "hidden",
+            "placement": "visible" if opt.spot else "hidden",
             "undisturbed": not self.placement_problems,
             "placement_problems": self.placement_problems,
             "error": self.err,
@@ -359,6 +415,7 @@ class Run:
             "monitor": dataclasses.asdict(self.monitor) if self.monitor else None,
             "config": {
                 "args": args,
+                "window_size": list(self.size),
                 "env": environ,
                 "seconds": self.total,
                 "settle": sc.settle,

@@ -210,6 +210,13 @@ def test_a_failed_or_partial_artifact_is_rejected_by_load_flat(tmp_path: Path, o
         fr.load_flat(_artifact(tmp_path, **over))
 
 
+def test_schema_3_changed_only_the_transitions_so_schema_2_baselines_still_compare(
+    tmp_path: Path,
+):
+    assert fr.SCHEMA == 3
+    assert fr.load_flat(_artifact(tmp_path, schema=2))
+
+
 def test_load_flat_drops_pids_and_per_index_roles_so_runs_compare_by_what_they_measured(
     tmp_path: Path,
 ):
@@ -271,6 +278,28 @@ def test_compare_sets_uses_the_mean_of_each_side_and_reports_each_sides_spread(t
     assert row.b == pytest.approx(135.0)
     assert row.regressed  # +28 % > 15 %
     assert res.spread_a["anon_mb.total.mean"].rel_range_pct == pytest.approx(100 * 10 / 105)
+
+
+@pytest.mark.parametrize(
+    ("key", "a_value", "b_value"),
+    [
+        ("window_size", {"config": {"window_size": [1280, 720]}}, {"config": {"window_size": [2560, 1440]}}),
+        ("monitor", {"monitor": {"name": "DP-1"}}, {"monitor": {"name": "HDMI-A-1"}}),
+    ],
+)  # fmt: skip
+def test_compare_sets_warns_when_window_size_or_monitor_differ(
+    tmp_path: Path, key: str, a_value: dict, b_value: dict
+):
+    def with_(paths: list[Path], extra: dict) -> list[Path]:
+        for p in paths:
+            p.write_text(json.dumps({**json.loads(p.read_text()), **extra}))
+        return paths
+
+    a = with_(_runs(tmp_path / "a", [100.0] * 3), a_value)
+    b = with_(_runs(tmp_path / "b", [100.0] * 3), b_value)
+    res = fr.compare_sets(a, b, fr.DEFAULT_FAIL_ON)
+    assert any(key in w for w in res.warnings)
+    assert not any(key in w for w in fr.compare_sets(a, a, fr.DEFAULT_FAIL_ON).warnings)
 
 
 def test_compare_sets_refuses_fewer_than_min_repeats(tmp_path: Path):

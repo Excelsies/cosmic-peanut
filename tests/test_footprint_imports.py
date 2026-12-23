@@ -1,6 +1,12 @@
 """tools.footprint_imports: resident-memory cost of imports, measured in fresh interpreters."""
 
+import sys
+
+import pytest
+
 from tools import footprint_imports as fi
+
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
 
 
 def test_uss_grows_by_about_what_was_touched():
