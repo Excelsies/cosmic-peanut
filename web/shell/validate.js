@@ -21,7 +21,7 @@
  *   playing: boolean; index: number | null; count: number; hostTime: number; serial: number }} NowPlaying
  * @typedef {{ title: string; artist: string; album: string; duration: number | null; playable: boolean }} QueueEntry
  * @typedef {{ entries: QueueEntry[] }} Queue
- * @typedef {{ quality?: QualityMode; reduceFlashing?: boolean; autoCycleSeconds?: number;
+ * @typedef {{ quality?: QualityMode; reduceFlashing?: boolean; autoCycleSeconds?: number; unloadHiddenSeconds?: number;
  *   hudVisible?: boolean; photosensitivityNoticeSeen?: boolean; transparent?: boolean;
  *   backgroundOpacity?: number; visualOpacity?: number }} Settings
  * @typedef {{ hostCpu: number; rssMb: number; analysisMsP50: number; captureToSendMsP95: number;
@@ -226,6 +226,10 @@ function parseQueue(v) {
 /** Same floor as VISUAL_OPACITY_MIN in src/tidalviz/settings.py. */
 export const VISUAL_OPACITY_MIN = 0.1;
 
+/** Same ceiling as UNLOAD_HIDDEN_MAX_S in src/tidalviz/settings.py (a longer delay would also
+ * overflow setTimeout and fire at once). */
+export const UNLOAD_HIDDEN_MAX_S = 86_400;
+
 /** @param {unknown} v @returns {Settings} */
 export function parseSettings(v) {
   /** @type {Settings} */
@@ -234,6 +238,9 @@ export function parseSettings(v) {
   if (isStr(v.quality) && QUALITIES.includes(v.quality)) out.quality = /** @type {QualityMode} */ (v.quality);
   if (isBool(v.reduceFlashing)) out.reduceFlashing = v.reduceFlashing;
   if (isNum(v.autoCycleSeconds) && v.autoCycleSeconds >= 0) out.autoCycleSeconds = v.autoCycleSeconds;
+  if (isNum(v.unloadHiddenSeconds) && v.unloadHiddenSeconds >= 0 && v.unloadHiddenSeconds <= UNLOAD_HIDDEN_MAX_S) {
+    out.unloadHiddenSeconds = v.unloadHiddenSeconds;
+  }
   if (isBool(v.hudVisible)) out.hudVisible = v.hudVisible;
   if (isBool(v.photosensitivityNoticeSeen)) out.photosensitivityNoticeSeen = v.photosensitivityNoticeSeen;
   if (isBool(v.transparent)) out.transparent = v.transparent;

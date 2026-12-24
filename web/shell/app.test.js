@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "./app.js";
+import { createPluginHost } from "./pluginHost.js";
 
 /** @param {Partial<import("./validate.js").VizInfo>} o @returns {import("./validate.js").VizInfo} */
 const viz = (o) => ({
@@ -799,5 +800,347 @@ describe("app: visibility", () => {
     host.show.mockClear();
     vi.advanceTimersByTime(120_000);
     expect(host.show).not.toHaveBeenCalled();
+  });
+});
+
+describe("app: unload while hidden", () => {
+  const MIN = 60_000;
+  /** @param {Record<string, unknown>} [settings] */
+  const greet = (settings = {}) => hello({ settings: { photosensitivityNoticeSeen: true, ...settings } });
+  /** @param {ReturnType<typeof setup>["app"]} app @param {boolean} visible */
+  const win = (app, visible) => app.handle({ type: "windowVisibility", visible });
+  /** The page's own visibility. @param {boolean} visible */
+  const setPage = (visible) =>
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => (visible ? "visible" : "hidden") });
+  /** @param {boolean} visible */
+  const page = (visible) => {
+    setPage(visible);
+    document.dispatchEvent(new Event("visibilitychange"));
+  };
+  afterEach(() => setPage(true));
+
+  it("drops the plugins after 5 minutes hidden by default, and loads the selection again on show", () => {
+    const { app, host, sent } = setup();
+    app.handle(greet());
+    win(app, false);
+    vi.advanceTimersByTime(5 * MIN - 1);
+    expect(host.dispose).not.toHaveBeenCalled();
+    sent.length = 0;
+    vi.advanceTimersByTime(1);
+    expect(host.dispose).toHaveBeenCalledTimes(1);
+    expect(app.selected).toBe("builtin/bars");
+    expect(sent).toEqual([]); // nothing persisted or reported: not a switch, not a failure
+    host.show.mockClear();
+    win(app, true);
+    expect(host.show.mock.calls).toEqual([[A, { hue: 120 }]]);
+    // The plugin host is told it's visible first, so the new frame starts as visible.
+    expect(host.setVisible.mock.invocationCallOrder.at(-1)).toBeLessThan(host.show.mock.invocationCallOrder[0]);
+  });
+
+  it("a hidden page counts like an off-screen window", () => {
+    const { app, host } = setup();
+    app.handle(greet({ unloadHiddenSeconds: 60 }));
+    page(false);
+    vi.advanceTimersByTime(MIN);
+    expect(host.dispose).toHaveBeenCalledTimes(1);
+    host.show.mockClear();
+    page(true);
+    expect(host.show).toHaveBeenCalledTimes(1);
+  });
+
+  it("the time starts over on every show", () => {
+    const { app, host } = setup();
+    app.handle(greet({ unloadHiddenSeconds: 60 }));
+    host.show.mockClear();
+    for (let i = 0; i < 3; i++) {
+      win(app, false);
+      vi.advanceTimersByTime(MIN - 1000);
+      win(app, true);
+    }
+    vi.advanceTimersByTime(10 * MIN);
+    expect(host.dispose).not.toHaveBeenCalled();
+    expect(host.show).not.toHaveBeenCalled(); // nothing was unloaded, so nothing loads again
+  });
+
+  it("the page hiding after the window went off screen doesn't restart the time", () => {
+    const { app, host } = setup();
+    app.handle(greet({ unloadHiddenSeconds: 60 }));
+    win(app, false);
+    vi.advanceTimersByTime(40_000);
+    page(false);
+    vi.advanceTimersByTime(20_000);
+    expect(host.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("Off never unloads", () => {
+    const { app, host } = setup();
+    app.handle(greet({ unloadHiddenSeconds: 0 }));
+    win(app, false);
+    vi.advanceTimersByTime(24 * 60 * MIN);
+    expect(host.dispose).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBeLessThanOrEqual(1); // at most the overlay's idle timer
+  });
+
+  it("applies a changed setting at once, counting from when the window was hidden", () => {
+    const { app, host } = setup();
+    app.handle(greet({ unloadHiddenSeconds: 0 }));
+    win(app, false);
+    vi.advanceTimersByTime(10 * MIN);
+    app.handle(greet({ unloadHiddenSeconds: 15 * 60 }));
+    vi.advanceTimersByTime(5 * MIN - 1);
+    expect(host.dispose).not.toHaveBeenCalled();
+    app.handle(greet({ unloadHiddenSeconds: 60 })); // already past it
+    vi.advanceTimersByTime(0);
+    expect(host.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("the panel's own control applies at once too", () => {
+    const { app, root, host } = setup();
+    app.handle(greet({ unloadHiddenSeconds: 0 }));
+    win(app, false);
+    const s = /** @type {HTMLSelectElement} */ (root.querySelector("#unload-hidden"));
+    s.value = "60";
+    s.dispatchEvent(new Event("change"));
+    vi.advanceTimersByTime(MIN);
+    expect(host.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("turning it off while hidden cancels the pending unload", () => {
+    const { app, host } = setup();
+    app.handle(greet({ unloadHiddenSeconds: 60 }));
+    win(app, false);
+    app.handle(greet({ unloadHiddenSeconds: 0 }));
+    vi.advanceTimersByTime(10 * MIN);
+    expect(host.dispose).not.toHaveBeenCalled();
+  });
+
+  it("never unloads a visible window, even before the show has been announced", () => {
+    const { app, host } = setup();
+    app.handle(greet({ unloadHiddenSeconds: 60 }));
+    page(false);
+    setPage(true); // visible again; visibilitychange is still queued behind the timer
+    vi.advanceTimersByTime(MIN);
+    expect(host.dispose).not.toHaveBeenCalled();
+  });
+
+  it("loads what was selected while unloaded, and nothing before the show", () => {
+    const { app, host, last } = setup();
+    app.handle(greet({ unloadHiddenSeconds: 60 }));
+    win(app, false);
+    vi.advanceTimersByTime(MIN);
+    host.show.mockClear();
+    app.select("builtin/orb");
+    expect(host.show).not.toHaveBeenCalled();
+    expect(last("select")).toEqual({ type: "select", key: "builtin/orb" });
+    win(app, true);
+    expect(host.show.mock.calls).toEqual([[B, {}]]);
+  });
+
+  it("a removed or disabled selection gives way to another, loaded on show", () => {
+    for (const msg of /** @type {import("./validate.js").HostMessage[]} */ ([
+      { type: "visualizers", visualizers: [C], repos: [] },
+      { type: "disabled", key: "builtin/bars", reason: "test" },
+    ])) {
+      const { app, host } = setup();
+      app.handle(greet({ unloadHiddenSeconds: 60 }));
+      win(app, false);
+      vi.advanceTimersByTime(MIN);
+      host.show.mockClear();
+      app.handle(msg);
+      expect(host.show).not.toHaveBeenCalled();
+      win(app, true);
+      expect(host.show).toHaveBeenCalledTimes(1);
+      expect(host.show.mock.calls[0][0].key).toBe(app.selected);
+      expect(app.selected).not.toBe("builtin/bars");
+    }
+  });
+
+  it("loads the newest version of the selection after a dev reload while unloaded", () => {
+    const { app, host } = setup();
+    app.handle(greet({ unloadHiddenSeconds: 60 }));
+    win(app, false);
+    vi.advanceTimersByTime(MIN);
+    host.show.mockClear();
+    const edited = { ...A, name: "Bars 2", pageUrl: "about:blank#2" };
+    app.handle({ type: "visualizers", visualizers: [edited, B, C], repos: [] });
+    app.handle({ type: "reload", key: A.key });
+    expect(host.show).not.toHaveBeenCalled();
+    win(app, true);
+    expect(host.show.mock.calls).toEqual([[edited, { hue: 120 }]]);
+  });
+
+  it("a reconnect while unloaded loads nothing until the show", () => {
+    const { app, host } = setup();
+    app.handle(greet({ unloadHiddenSeconds: 60 }));
+    win(app, false);
+    vi.advanceTimersByTime(MIN);
+    host.show.mockClear();
+    app.handle(greet({ unloadHiddenSeconds: 60 }));
+    win(app, false);
+    vi.advanceTimersByTime(10 * MIN);
+    expect(host.show).not.toHaveBeenCalled();
+    expect(host.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("a page hidden from the start unloads too, and a second hide unloads again", () => {
+    const { app, host } = setup();
+    setPage(false);
+    app.handle(greet({ unloadHiddenSeconds: 60 }));
+    vi.advanceTimersByTime(MIN);
+    expect(host.dispose).toHaveBeenCalledTimes(1);
+    page(true);
+    page(false);
+    vi.advanceTimersByTime(MIN);
+    expect(host.dispose).toHaveBeenCalledTimes(2);
+  });
+
+  it("doesn't step the auto-cycle for an unload", () => {
+    const { app, host } = setup();
+    app.handle(greet({ unloadHiddenSeconds: 60, autoCycleSeconds: 30 }));
+    win(app, false);
+    host.show.mockClear();
+    vi.advanceTimersByTime(10 * MIN);
+    expect(host.show).not.toHaveBeenCalled();
+    expect(app.selected).toBe("builtin/bars");
+    win(app, true);
+    expect(host.show.mock.calls).toEqual([[A, { hue: 120 }]]);
+    vi.advanceTimersByTime(30_000);
+    expect(host.show).toHaveBeenLastCalledWith(B, {});
+  });
+});
+
+describe("app: the unload-while-hidden setting", () => {
+  /** @param {HTMLElement} root */
+  const select = (root) => /** @type {HTMLSelectElement} */ (root.querySelector("#unload-hidden"));
+  const choices = (/** @type {HTMLSelectElement} */ s) => [...s.options].map((o) => [o.value, o.textContent]);
+
+  it("offers Off to 1 hour, on 5 minutes unless the host says otherwise, and says what it does", () => {
+    const { app, root } = setup();
+    app.handle(hello());
+    const s = select(root);
+    expect(root.querySelector('label[for="unload-hidden"]')?.textContent).toBe("Free memory when hidden");
+    expect(choices(s)).toEqual([
+      ["0", "Off"], ["60", "After 1 min"], ["300", "After 5 min"], ["900", "After 15 min"],
+      ["1800", "After 30 min"], ["3600", "After 1 hour"],
+    ]);
+    expect(s.value).toBe("300");
+    expect(s.closest(".field")?.nextElementSibling?.textContent).toBe(
+      "Unloads the visualizer once the window has been out of sight this long. It starts over when you return; music keeps playing.",
+    );
+  });
+
+  it("saves a choice", () => {
+    const { app, root, last } = setup();
+    app.handle(hello());
+    const s = select(root);
+    s.value = "0";
+    s.dispatchEvent(new Event("change"));
+    expect(last("settings")).toEqual({ type: "settings", unloadHiddenSeconds: 0 });
+  });
+
+  it("keeps and names a value that isn't among the choices", () => {
+    for (const [value, label] of [[90, "After 90 s"], [120, "After 2 min"], [7200, "After 2 hours"]]) {
+      const { app, root } = setup();
+      app.handle(hello({ settings: { unloadHiddenSeconds: Number(value) } }));
+      expect(select(root).value).toBe(String(value));
+      expect(select(root).selectedOptions[0].textContent).toBe(label);
+    }
+  });
+});
+
+describe("app: unload while hidden, with the real plugin host", () => {
+  /** The app over the real plugin host; only the iframes' insides are faked. */
+  function real() {
+    document.body.innerHTML = '<div id="app"></div>';
+    const root = /** @type {HTMLElement} */ (document.getElementById("app"));
+    /** @type {{ port: any, iframe: HTMLIFrameElement }[]} */ const frames = [];
+    /** @type {any[]} */ const sent = [];
+    /** @type {any[]} */ const inits = [];
+    const app = createApp({
+      root,
+      send: (m) => (sent.push(m), true),
+      createPluginHost: (deps) =>
+        createPluginHost({
+          ...deps,
+          createFrame: () => {
+            const iframe = document.createElement("iframe");
+            Object.defineProperty(iframe, "contentWindow", { get: () => ({ postMessage: (/** @type {any} */ m) => inits.push(m) }) });
+            frames.push({ iframe, port: null });
+            return iframe;
+          },
+          createChannel: () => {
+            const port = { posted: /** @type {any[]} */ ([]), onmessage: null, postMessage(/** @type {any} */ m) { this.posted.push(m); }, close() {} };
+            /** @type {any} */ (frames.at(-1)).port = port;
+            return /** @type {any} */ ({ port1: port, port2: {} });
+          },
+        }),
+    });
+    const start = (/** @type {number} */ i) => {
+      frames[i].iframe.dispatchEvent(new Event("load"));
+      frames[i].port.onmessage?.({ data: { type: "ready" } });
+    };
+    const live = () => [...root.querySelectorAll("iframe.viz-frame")];
+    return { app, root, frames, sent, inits, start, live };
+  }
+
+  it("drops the active, the fading and the waiting frame, with no error, and shows one directly on return", () => {
+    const { app, root, frames, sent, start, live } = real();
+    app.handle(hello({ settings: { photosensitivityNoticeSeen: true, unloadHiddenSeconds: 1 } }));
+    start(0);
+    app.select(B.key);
+    start(1); // crossfading: 0 fades out
+    app.select(C.key);
+    start(2); // waits for the fade
+    expect(live()).toHaveLength(3);
+    app.handle({ type: "windowVisibility", visible: false });
+    sent.length = 0;
+    vi.advanceTimersByTime(1100);
+    expect(live()).toHaveLength(0);
+    for (const f of frames) expect(f.port.posted.at(-1)).toEqual({ type: "dispose" });
+    vi.advanceTimersByTime(60_000); // no fade, ready or click timer comes back to life
+    expect(sent).toEqual([]);
+    expect(frames).toHaveLength(3);
+    expect(/** @type {HTMLElement} */ (root.querySelector("#error")).hidden).toBe(true);
+
+    app.handle({ type: "windowVisibility", visible: true });
+    expect(live()).toHaveLength(1);
+    expect(frames[3].iframe.style.opacity).toBe("1"); // no fade from an empty stage
+    start(3);
+    expect(app.pluginHost.activeKey).toBe(C.key);
+  });
+
+  it("survives quick hides and shows, during unloading and before the new frame is ready", () => {
+    const { app, frames, sent, start, live } = real();
+    app.handle(hello({ settings: { photosensitivityNoticeSeen: true, unloadHiddenSeconds: 1 } }));
+    const win = (/** @type {boolean} */ visible) => app.handle({ type: "windowVisibility", visible });
+    win(false);
+    vi.advanceTimersByTime(1000); // unloaded; the old frame is still being removed
+    win(true);
+    win(false);
+    win(true);
+    expect(frames).toHaveLength(2); // one reload, not one per show
+    vi.advanceTimersByTime(100);
+    expect(live()).toEqual([frames[1].iframe]);
+    win(false); // hidden again before it was ever ready
+    vi.advanceTimersByTime(1100);
+    expect(live()).toHaveLength(0);
+    win(true);
+    start(2);
+    vi.advanceTimersByTime(20_000);
+    expect(live()).toEqual([frames[2].iframe]);
+    expect(sent.filter((m) => m.type === "pluginError")).toEqual([]);
+  });
+
+  it("the new frame gets the settings and params a first load would", () => {
+    const { app, root, inits, start } = real();
+    app.handle(hello({ scale: 1.5, refreshHz: 30, settings: { photosensitivityNoticeSeen: true, unloadHiddenSeconds: 1, reduceFlashing: false } }));
+    start(0);
+    app.handle({ type: "windowVisibility", visible: false });
+    vi.advanceTimersByTime(1100);
+    app.handle({ type: "windowVisibility", visible: true });
+    start(1);
+    expect(inits[1]).toEqual(inits[0]);
+    expect(inits[1]).toMatchObject({ params: { hue: 120 }, maxDpr: 1.5, fpsCap: 30, reduceFlashing: false, visible: true });
+    expect(root.querySelector(".now-name")?.textContent).toBe("Bars");
   });
 });

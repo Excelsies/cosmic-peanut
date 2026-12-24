@@ -1326,3 +1326,15 @@ async def test_a_new_refresh_rate_asks_for_the_scale_again(
                     pass
         finally:
             await h.stop()
+
+
+@pytest.mark.asyncio
+async def test_unload_hidden_seconds_is_a_shell_setting_that_persists(host: Host, http):
+    shell = await connect(host, http)
+    hello = await shell.next_json("hello")
+    assert hello["settings"]["unloadHiddenSeconds"] == 300
+    await shell.send({"type": "settings", "unloadHiddenSeconds": 0})
+    await asyncio.sleep(0.1)
+    assert host.settings.data["unloadHiddenSeconds"] == 0
+    again = await connect(host, http)
+    assert (await again.next_json("hello"))["settings"]["unloadHiddenSeconds"] == 0

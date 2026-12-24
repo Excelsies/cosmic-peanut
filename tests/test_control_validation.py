@@ -15,6 +15,7 @@ VALID: list[dict[str, Any]] = [
     {"type": "settings", "quality": "auto"},
     {"type": "settings", "reduceFlashing": True, "autoCycleSeconds": 30, "hudVisible": False},
     {"type": "settings", "somethingNew": [1, 2]},
+    {"type": "settings", "unloadHiddenSeconds": 300},
     {"type": "settings", "backgroundOpacity": 0, "visualOpacity": 0.5},
     {"type": "pluginError", "key": "a/b", "message": "boom", "fatal": False},
     {
@@ -67,6 +68,7 @@ INVALID: list[dict[str, Any]] = [
     {"type": "settings", "quality": 3},
     {"type": "settings", "reduceFlashing": "yes"},
     {"type": "settings", "autoCycleSeconds": "30"},
+    {"type": "settings", "unloadHiddenSeconds": "300"},
     {"type": "settings", "hudVisible": 1},
     {"type": "settings", "backgroundOpacity": "0.5"},
     {"type": "settings", "visualOpacity": "0.5"},

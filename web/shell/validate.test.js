@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseHostMessage, parsePluginMessage } from "./validate.js";
+import { parseHostMessage, parsePluginMessage, parseSettings } from "./validate.js";
 
 const viz = {
   key: "builtin/bars",
@@ -187,5 +187,13 @@ describe("parsePluginMessage", () => {
       message: "m",
       fatal: false,
     });
+  });
+});
+
+describe("parseSettings: unloadHiddenSeconds", () => {
+  it("takes 0 (off) up to a day and drops anything else", () => {
+    for (const v of [0, 1, 300, 86_400]) expect(parseSettings({ unloadHiddenSeconds: v })).toEqual({ unloadHiddenSeconds: v });
+    // A longer delay would overflow setTimeout and unload at once.
+    for (const v of [-1, 86_401, 1e12, Infinity, NaN, "300", null]) expect(parseSettings({ unloadHiddenSeconds: v })).toEqual({});
   });
 });

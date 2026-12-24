@@ -348,6 +348,7 @@ Tidalviz is a standalone desktop app with its own window that sits anywhere on t
 - **Full screen** stays available (F), and leaving it returns the window to its previous spot.
 - The window keeps rendering while another app has focus. It stops only when minimized, hidden or fully covered, as the Performance section describes.
 - A standard Dock icon and app menu, with Quit (⌘Q) and Close Window (⌘W) behaving as usual on macOS.
+- **Free memory when hidden:** a window that stays out of sight (minimized, hidden, on a workspace no monitor shows) for 5 minutes by default unloads its visualizer and loads it again when shown, so the animation starts over. Selection, params and settings are kept, and audio and playback go on. The time can be changed, or the feature turned off.
 - **Source picker:** "All audio" plus a live list of apps currently producing sound, which updates as apps start and stop.
 - **Library:** a grid of installed visualizers with thumbnail, name, repo and a 2D/3D badge. From here users can add a URL, add a dev folder, update, roll back or remove.
 - **Parameters:** controls generated from the manifest's `params`. Values persist per visualizer, with a reset.

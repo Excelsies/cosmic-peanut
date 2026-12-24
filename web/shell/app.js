@@ -35,6 +35,7 @@ const LOG_LINES = 200;
 // A plugin failing every other frame never reaches the SDK's 3-in-a-row fatal limit.
 const ERRORS_PER_S = 5;
 const AUTO_CYCLE_CHOICES = [0, 15, 30, 60, 120, 300];
+const UNLOAD_HIDDEN_CHOICES = [0, 60, 300, 900, 1800, 3600];
 const QUALITY_LABELS = /** @type {const} */ ([
   ["auto", "Auto"],
   ["high", "High"],
@@ -45,6 +46,13 @@ const CONNECTING = "Connecting to Tidalviz…";
 
 /** @param {number} s */
 const cycleLabel = (s) => (s === 0 ? "Off" : s < 60 ? `Every ${s} s` : `Every ${s / 60} min`);
+
+/** @param {number} s */
+const unloadLabel = (s) => {
+  if (s === 0) return "Off";
+  if (s % 3600 === 0) return `After ${s / 3600} hour${s === 3600 ? "" : "s"}`;
+  return s % 60 === 0 ? `After ${s / 60} min` : `After ${s} s`;
+};
 
 /** @param {AppDeps} deps */
 export function createApp(deps) {
@@ -60,9 +68,9 @@ export function createApp(deps) {
   /** @type {Map<string, ParamValues>} */ const values = new Map();
   /** @type {string | null} */ let selected = null;
   /** @type {string[]} */ const history = [];
-  /** @type {Required<Pick<Settings, "quality" | "reduceFlashing" | "autoCycleSeconds" | "hudVisible" | "transparent" | "backgroundOpacity" | "visualOpacity">>} */
+  /** @type {Required<Pick<Settings, "quality" | "reduceFlashing" | "autoCycleSeconds" | "unloadHiddenSeconds" | "hudVisible" | "transparent" | "backgroundOpacity" | "visualOpacity">>} */
   const settings = {
-    quality: "auto", reduceFlashing: true, autoCycleSeconds: 0, hudVisible: false, transparent: false,
+    quality: "auto", reduceFlashing: true, autoCycleSeconds: 0, unloadHiddenSeconds: 300, hudVisible: false, transparent: false,
     backgroundOpacity: 0, visualOpacity: 1,
   };
   // Transparent: no backdrop, so the desktop shows behind the (alpha) plugin canvas.
@@ -84,6 +92,11 @@ export function createApp(deps) {
   // even when its workspace isn't shown. Visible means both the page and the host say so.
   let hostVisible = true;
   const visible = () => hostVisible && doc.visibilityState !== "hidden";
+  /** When the window went out of sight (`Date.now()`). @type {number | null} */
+  let hiddenSince = null;
+  /** @type {ReturnType<typeof setTimeout> | undefined} */ let unloadTimer;
+  /** Hidden long enough that no visualizer is loaded; `selected` says what loads on show. */
+  let unloaded = false;
   let connectionMessage = false;
   /** Visualizer whose error the overlay shows. @type {string | null} */ let errorKey = null;
 
@@ -366,6 +379,23 @@ export function createApp(deps) {
   /** @param {string} id @param {string} label @param {HTMLElement} control */
   const field = (id, label, control) => h("div", { class: "field" }, h("label", { for: id }, label), control);
 
+  /** A select over a number of seconds; a saved value that isn't a choice gets its own option.
+   * @param {string} id @param {number[]} choices @param {(s: number) => string} label
+   * @param {"autoCycleSeconds" | "unloadHiddenSeconds"} key @param {() => void} apply */
+  function secondsSelect(id, choices, label, key, apply) {
+    const all = choices.includes(settings[key]) ? choices : [...choices, settings[key]];
+    const el = /** @type {HTMLSelectElement} */ (
+      h("select", { id }, all.map((s) => h("option", { value: String(s) }, label(s))))
+    );
+    el.value = String(settings[key]);
+    el.addEventListener("change", () => {
+      settings[key] = Number(el.value);
+      send({ type: "settings", [key]: settings[key] });
+      apply();
+    });
+    return el;
+  }
+
   function renderSettings() {
     const quality = /** @type {HTMLSelectElement} */ (
       h("select", { id: "quality" }, QUALITY_LABELS.map(([v, l]) => h("option", { value: v }, l)))
@@ -401,18 +431,8 @@ export function createApp(deps) {
     };
     const backgroundOpacity = opacitySlider("background-opacity", 0, "backgroundOpacity");
     const visualOpacity = opacitySlider("visual-opacity", VISUAL_OPACITY_MIN, "visualOpacity");
-    const cycle = /** @type {HTMLSelectElement} */ (
-      h("select", { id: "auto-cycle" }, AUTO_CYCLE_CHOICES.map((s) => h("option", { value: String(s) }, cycleLabel(s))))
-    );
-    if (!AUTO_CYCLE_CHOICES.includes(settings.autoCycleSeconds)) {
-      cycle.append(h("option", { value: String(settings.autoCycleSeconds) }, cycleLabel(settings.autoCycleSeconds)));
-    }
-    cycle.value = String(settings.autoCycleSeconds);
-    cycle.addEventListener("change", () => {
-      settings.autoCycleSeconds = Number(cycle.value);
-      send({ type: "settings", autoCycleSeconds: settings.autoCycleSeconds });
-      armCycle();
-    });
+    const cycle = secondsSelect("auto-cycle", AUTO_CYCLE_CHOICES, cycleLabel, "autoCycleSeconds", armCycle);
+    const unloadHidden = secondsSelect("unload-hidden", UNLOAD_HIDDEN_CHOICES, unloadLabel, "unloadHiddenSeconds", armUnload);
     settingsBody.replaceChildren(
       field("quality", "Quality", quality),
       h("p", { class: "hint muted" }, "Balanced caps resolution at 1.5×; Battery at 1× and 30 fps."),
@@ -421,6 +441,12 @@ export function createApp(deps) {
       field("background-opacity", "Background opacity", backgroundOpacity),
       field("visual-opacity", "Visual opacity", visualOpacity),
       field("auto-cycle", "Auto-cycle", cycle),
+      field("unload-hidden", "Free memory when hidden", unloadHidden),
+      h(
+        "p",
+        { class: "hint muted" },
+        "Unloads the visualizer once the window has been out of sight this long. It starts over when you return; music keeps playing.",
+      ),
       h("h3", { class: "section-title" }, "Window"),
       h(
         "div",
@@ -448,6 +474,39 @@ export function createApp(deps) {
     }
   }
 
+  // ---- unload while hidden -------------------------------------------------------------------
+  /** The only way the selection gets on the stage: not while unloaded. */
+  function mount() {
+    const v = selected ? find(selected) : undefined;
+    if (v && !unloaded) pluginHost.show(v, valuesFor(v));
+  }
+
+  /** Drop every plugin frame, to free their memory. Selection and settings stay. */
+  function unload() {
+    if (visible()) return; // shown, and the event is still on its way
+    unloaded = true;
+    pluginHost.dispose();
+    // A request to release the web process's freed memory would go here. Measured with Bars on
+    // WebKitGTK: it frees the canvas buffers only if the frames leave the DOM at once (web GPU
+    // 91 MB); with `drop()`'s 100 ms delayed removal they stay held (213 MB) until the window
+    // composites again (107 MB).
+  }
+
+  /** Follows visibility and the setting: one timer while hidden, a load on show. */
+  function armUnload() {
+    clearTimeout(unloadTimer);
+    if (visible()) {
+      hiddenSince = null;
+      if (!unloaded) return;
+      unloaded = false;
+      mount();
+      return;
+    }
+    hiddenSince ??= Date.now();
+    const s = settings.unloadHiddenSeconds;
+    if (!unloaded && s > 0) unloadTimer = setTimeout(unload, Math.max(0, hiddenSince + s * 1000 - Date.now()));
+  }
+
   // ---- selection -----------------------------------------------------------------------------
   /** @param {string} key @param {{ persist?: boolean }} [opts] */
   function select(key, opts = {}) {
@@ -460,7 +519,7 @@ export function createApp(deps) {
         history.push(selected);
       }
       selected = key;
-      pluginHost.show(v, valuesFor(v));
+      mount();
       renderNow();
       renderLib();
       renderParamsPanel();
@@ -706,6 +765,7 @@ export function createApp(deps) {
     pluginHost.setVisible(v);
     player.sync();
     armCycle();
+    armUnload();
     // Hidden pages' timers are throttled past the hang threshold: the host pauses its watchdog.
     send({ type: "visibility", visible: v });
   }
@@ -749,6 +809,7 @@ export function createApp(deps) {
         renderSettings();
         renderSources();
         armCycle();
+        armUnload();
         // The host's watchdog keeps the last `visibility` across reconnects: restate it.
         send({ type: "visibility", visible: visible() });
         if (msg.settings.photosensitivityNoticeSeen !== true) {

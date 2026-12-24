@@ -13,11 +13,13 @@ from tidalviz.settings_writer import LatestWriter, Write
 
 QUALITY_MODES = ("auto", "high", "balanced", "battery")
 VISUAL_OPACITY_MIN = 0.1  # same floor as web/shell/validate.js
+UNLOAD_HIDDEN_MAX_S = 86_400  # same ceiling as web/shell/validate.js
 
 DEFAULTS: dict[str, Any] = {
     "quality": "auto",
     "reduceFlashing": True,
     "autoCycleSeconds": 0,
+    "unloadHiddenSeconds": 300,  # hidden this long, the visualizer is unloaded; 0 = never
     "hudVisible": False,
     "photosensitivityNoticeSeen": False,
     "active": None,
@@ -54,6 +56,7 @@ _VALID: dict[str, Callable[[Any], bool]] = {
     "quality": lambda v: v in QUALITY_MODES,
     "reduceFlashing": _is_bool,
     "autoCycleSeconds": lambda v: type(v) is int and 0 <= v <= 3600,
+    "unloadHiddenSeconds": lambda v: type(v) is int and 0 <= v <= UNLOAD_HIDDEN_MAX_S,
     "hudVisible": _is_bool,
     "photosensitivityNoticeSeen": _is_bool,
     "active": lambda v: v is None or (isinstance(v, str) and 0 < len(v) <= 200),

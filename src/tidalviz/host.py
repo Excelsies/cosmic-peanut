@@ -68,6 +68,7 @@ SHELL_SETTINGS = (
     "quality",
     "reduceFlashing",
     "autoCycleSeconds",
+    "unloadHiddenSeconds",
     "hudVisible",
     "photosensitivityNoticeSeen",
     "transparent",
