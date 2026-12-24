@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from urllib.parse import unquote, urlparse
 
+from tidalviz.memory import limit_arenas
 from tidalviz.paths import default_root
 
 # Before numpy loads: OpenBLAS would start one idle worker per core, and every BLAS call here is
@@ -98,6 +99,7 @@ def launch_source(args: argparse.Namespace) -> str | None:
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    limit_arenas()  # before any thread is started
     root = args.home or default_root()
 
     listener = None

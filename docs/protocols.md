@@ -248,7 +248,8 @@ value applies at once; 0 = off). `hello.hostUnloads` says who does it:
   "hidden" keeps the process) or GTK says the window is minimized. Not in `--dev` or benchmark
   runs, nor while an install or update is being fetched or its prompt is open. No shell is
   connected meanwhile: analysis pauses, `status` notices wait for the next shell, and playback,
-  settings and source changes go on. The shell runs no timer of its own.
+  settings and source changes go on. The shell runs no timer of its own. 2 s after the end, if
+  the window is still hidden, the host hands its own free heap memory back (`malloc_trim`).
 - `false` (macOS, where ending the process needs a private call): the shell disposes every plugin
   frame (§5 `dispose`), keeping the selection and params, and loads the selection again, as a
   first load, when the window is shown. No message announces it.

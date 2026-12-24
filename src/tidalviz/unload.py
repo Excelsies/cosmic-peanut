@@ -9,9 +9,13 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Protocol
 
+from tidalviz.memory import release_free_memory
+
 log = logging.getLogger(__name__)
 
 SECOND_S = 1.0  # one second of the setting (tests scale it down)
+# The web process goes away, and the host drops its side of it, in the moments after it is ended.
+RELEASE_AFTER_S = 2.0
 
 
 class WebProcess(Protocol):
@@ -44,6 +48,7 @@ class HiddenUnload:
         self._hidden_since: float | None = None  # loop time
         self._timer: asyncio.TimerHandle | None = None
         self._task: asyncio.Task[None] | None = None
+        self._release: asyncio.TimerHandle | None = None  # the trim that follows an end
         self._changes = 0  # a look that was overtaken by a `refresh` must not act
         self._ended = False
         self._closed = False
@@ -53,6 +58,7 @@ class HiddenUnload:
             return
         if not hidden:
             self._hidden_since = None
+            self._cancel_release()  # on screen again: no pause now
         elif self._hidden_since is None:
             self._hidden_since = asyncio.get_running_loop().time()
         self.refresh()
@@ -77,8 +83,14 @@ class HiddenUnload:
         """The app is quitting: nothing is ended or reloaded from now on."""
         self._closed = True
         self.refresh()
+        self._cancel_release()
         if self._task is not None:
             self._task.cancel()
+
+    def _cancel_release(self) -> None:
+        if self._release is not None:
+            self._release.cancel()
+            self._release = None
 
     def _due(self) -> None:
         self._task = asyncio.get_running_loop().create_task(self._end(self._changes))
@@ -90,3 +102,5 @@ class HiddenUnload:
         log.info("window hidden for %d s: ending the web process", self._seconds())
         self._before_end()
         self._process.end_web_process()
+        loop = asyncio.get_running_loop()
+        self._release = loop.call_later(RELEASE_AFTER_S, release_free_memory)
