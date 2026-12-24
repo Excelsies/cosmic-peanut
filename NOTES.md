@@ -240,7 +240,7 @@ spike (`.tmp/player-spike`, throwaway) before this was written:
   verified unchanged): the stream linked to the null sink only, position tracked wall time
   (1.97 s after 2.0 s), the click grid played.
 
-## Free memory when hidden (2026-12-23)
+## Free memory when hidden (2026-12-23; host memory 2026-12-24)
 
 - **Linux ends the web process, macOS unloads the plugins.** Disposing the plugin iframes left
   Bars' GPU memory in place; ending the process frees all of the web process's memory, with public
@@ -257,11 +257,32 @@ spike (`.tmp/player-spike`, throwaway) before this was written:
   | 3840x2160 | Undertow | 88 MB / 466 MiB | 0 / 0 | 349 (437) ms |
 
   The host keeps its own GPU memory (72-168 MiB, by window size). No audio gap over 60 ms.
-- **The host grows with every page load** (not only these): about +50 MB over 22 returns, and
-  102 to 207 MB over 180, slowing. A bare `reload()` grows it too. It is mostly glibc arenas kept
-  by the host's many threads: with `MALLOC_ARENA_MAX=2`, 90 returns went 85 to 108 MB (default:
-  102 to 189). Allocator settings are unchanged. The in-process host (no GTK or WebKit) levels
-  off near 48 MB for 240 returns, then reads 58 MB at 480.
+- **The host limits itself to two malloc arenas** (`memory.limit_arenas`, glibc only; a user's
+  `MALLOC_ARENA_MAX` wins). Without it the host grew with every page load: each of its threads got
+  an arena of its own (24 in all) and freed memory stayed there, which `malloc_trim` hands back only
+  in part. The threads are mostly the asyncio default executor serving static files (8 to 28). Over
+  60 returns glibc's free bytes went from 40 to 82 MB while bytes in use rose 5 MB. Capping the
+  executor at 4 threads leaves 24 arenas and about 60% of the growth. 2 s after ending the web
+  process the host also trims (under 2 ms in the runs below).
+- **Host memory** (Pss_Anon + SwapPss, one run each unless noted, hidden window, 1 s setting, player playing;
+  "before" is the same tree without the arena limit and the trim):
+
+  | | Before | After |
+  | --- | --- | --- |
+  | Start-up, 2560x1440 | 82 MB | 81 MB |
+  | Shown for 12 s | 100 MB | 82 MB |
+  | 2560x1440, hidden after 1 / 30 / 60 / 90 returns | 101 / 148 / 170 / 185 MB | 81 / 91 / 97 / 101 MB |
+  | 3840x2160, hidden after 25 returns | 189 MB | 89 MB |
+  | Three minutes shown, a switch every 10 s, at the end (3 and 2 runs) | 110-112 MB | 88 MB |
+
+  First draw after a show, median (max): 295 (500) before and 318 (428) ms after at 2560x1440,
+  325 (472) and 316 (394) ms at 3840x2160. On a monitor where GTK draws at scale 2, the three
+  minutes end at 144 MB before and 103 MB after. Analysis p50 0.17 ms and p99 0.41 ms both ways. With 8
+  threads allocating flat out, analysis p99 is about 0.74 ms with two arenas and 0.62 ms without.
+- **What still grows:** 20 MB over 90 returns, slowing. About 30-50 KB a return is memory in use,
+  by native code that runs only with the real window: Python's objects stay flat, and the host
+  without GTK or WebKit levels off at 22 MB in use over 1300 shell connects. Right after a return
+  the host can read up to 17 MB above its hidden figure until the next trim.
 
 ## Beat tracking: Ballroom harness and a new tracker (2026-10-22)
 
