@@ -303,16 +303,19 @@ each figure is one run's skipped hops:
 
 - **Two arenas skip more hops when memory is short.** The run with 30 (rising steadily, longest
   wait between audio blocks 54 ms against 12-20 ms in the others) was on a machine swapping about
-  40,000 pages a second, 2.5 times the rate of any run beside it. Forced paging reproduces the
-  difference. Four arenas are level with no limit there.
+  40,000 pages a second, 2 to 2.5 times the rate of the runs beside it. Forced paging reproduces
+  the difference. Four arenas are level with no limit there, within what 3 runs can tell; they
+  were not run beside real swapping that heavy.
 - **Forced paging** is `madvise(MADV_PAGEOUT)` on every anonymous mapping of the host, harsher than
   ordinary swapping.
-- **Sound:** buffers reaching the sink after their play time were counted in the runs above (except
-  the 30-drop run and others of its session): none, except 1-2 in about 4,700 per run under forced
-  paging, at every arena count.
-- **Opening a folder** restarts playback, and the silence while the first folder of a session opens
-  was 47-59 ms in 6 runs without a limit, 48-119 ms in 7 with two arenas and 49-120 ms in 6 with
-  four. The longer cases are not explained.
+- **Sound:** skipped hops are lost to the picture only. Buffers reaching the sink after their play
+  time: none, except 1-2 in about 4,700 per run under forced paging, at every arena count. Not
+  counted in the 30-drop run's session or in the 6 ordinary runs after it. Every run used
+  `fakesink`, so a real device is not measured.
+- **Opening a folder** restarts playback. For the first folder of a session, command to audio was
+  about 61-77 ms in 6 runs without a limit and 60-151 ms in 12 with 2 or 4 arenas (estimated from
+  the playback position). 3 of 6 runs were long with each limit and none without; the long ones
+  also had 55-72 major page faults. Whether the limit causes this is not known.
 
 ## Beat tracking: Ballroom harness and a new tracker (2026-10-22)
 
