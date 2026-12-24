@@ -33,7 +33,7 @@ jobs:
         run: uv run pytest -m perf
 
   web:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest  # nothing here needs a Mac, and those runners are often full
     defaults:
       run:
         working-directory: web
