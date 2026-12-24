@@ -98,7 +98,7 @@ def launch_source(args: argparse.Namespace) -> str | None:
 
 def create_host(window: object, loop: asyncio.AbstractEventLoop, **options: Any) -> "Host":
     """The host for this platform's window, with the two joined: on Linux it watches Hyprland,
-    hears of minimizing and ends the web process of a hidden window."""
+    hears of minimizing and closing and ends the web process of a hidden window."""
     from tidalviz.host import Host
 
     # macOS: ending the web process needs a private call, so the shell unloads its plugins instead.
@@ -116,6 +116,8 @@ def create_host(window: object, loop: asyncio.AbstractEventLoop, **options: Any)
         window.on_minimized = lambda minimized: loop.call_soon_threadsafe(
             host.set_window_minimized, minimized
         )
+        # Queued before the window goes, so ahead of Hyprland no longer listing it.
+        window.on_closing = lambda: loop.call_soon_threadsafe(host.window_closing)
     return host
 
 

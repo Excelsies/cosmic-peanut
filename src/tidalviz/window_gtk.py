@@ -75,11 +75,13 @@ class GtkWindow(PyWebviewWindow):
 
     _refresh_hz = 0.0
     on_minimized: Callable[[bool], object] | None = None  # set before `attach`
+    on_closing: Callable[[], object] | None = None  # set before `attach`
 
     def attach(self, win: Any, *, borderless: bool) -> None:
         super().attach(win, borderless=borderless)
         win.events.before_show += self._clear_backgrounds
         win.events.before_show += self._watch_minimized
+        win.events.closing += self._closing
 
     def _clear_backgrounds(self) -> None:
         """The window, its scrolled window and the web view each paint a background."""
@@ -103,6 +105,12 @@ class GtkWindow(PyWebviewWindow):
             return False  # GTK goes on handling it
 
         _on_main(lambda: self.win.native.connect("window-state-event", changed))
+
+    def _closing(self) -> None:
+        """Runs on the GTK thread before the window goes. Returns None: False would refuse the
+        close, which nothing here does (nor is `confirm_close` on)."""
+        if self.on_closing is not None:
+            self.on_closing()
 
     def end_web_process(self) -> None:
         _on_main(lambda: self._webview().terminate_web_process())

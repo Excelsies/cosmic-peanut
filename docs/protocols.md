@@ -256,7 +256,8 @@ Wayland, so **on a Wayland desktop other than Hyprland the setting has no effect
   source changes go on. Only the player's `status` notices (and the one about a missing saved
   source) wait for the next shell; other messages are dropped. The shell runs no timer of its
   own. 2 s after the end, if the window is still hidden, the host hands its own free heap
-  memory back (`malloc_trim`).
+  memory back (`malloc_trim`). From the moment the window is closing, nothing is ended or
+  reloaded.
 - `false` (macOS, where ending the process needs a private call): the shell disposes every plugin
   frame (§5 `dispose`), keeping the selection and params, and loads the selection again, as a
   first load, when the window is shown. No message announces it. With the install prompt open it

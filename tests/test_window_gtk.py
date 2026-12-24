@@ -155,6 +155,7 @@ class _Event:
 class _Events:
     def __init__(self) -> None:
         self.before_show = _Event()
+        self.closing = _Event()
 
 
 class _Native:

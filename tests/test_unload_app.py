@@ -3,12 +3,15 @@ the sockets are real; only the two calls into GTK's web view are recorded (`test
 drives those)."""
 
 import asyncio
+import logging
 import os
 import shutil
 import sys
 import tempfile
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -87,6 +90,52 @@ async def test_a_hyprland_hide_ends_the_web_process(
     await hypr.emit("movewindowv2>>0x1,21,21")
     await settle(LONG)
     assert calls == ["end"]
+
+
+def attached(window: Any) -> Any:
+    """`window` joined to a pywebview window that is never shown; the events are pywebview's own."""
+    from webview.event import Event  # type: ignore[import-untyped]
+
+    events = SimpleNamespace(before_show=Event(None, True), closing=Event(None, True))
+    window.attach(SimpleNamespace(events=events), borderless=False)
+    return events
+
+
+async def close(window_events: Any, hypr: FakeHyprland) -> None:
+    """As pywebview closes: `closing`, then the window goes and Hyprland no longer lists it."""
+    assert window_events.closing.set() is False  # nothing of ours refuses the close
+    hypr.clients = []
+    await hypr.emit("closewindow>>0x1")
+    await settle(LONG)
+
+
+@pytest.mark.asyncio
+async def test_closing_an_ended_window_reloads_nothing(
+    wired: tuple[Host, object, list[str]], hypr: FakeHyprland, caplog: pytest.LogCaptureFixture
+):
+    _, window, calls = wired
+    events = attached(window)
+    hypr.clients = [hyprland_client(21, pid=os.getpid())]
+    await hypr.emit("movewindowv2>>0x1,21,21")
+    await settle(LONG)
+    assert calls == ["end"]
+    with caplog.at_level(logging.INFO):
+        await close(events, hypr)
+    assert "window on screen" in caplog.text  # unknown still reads as visible
+    assert calls == ["end"]
+
+
+@pytest.mark.asyncio
+async def test_closing_during_the_countdown_ends_nothing(
+    wired: tuple[Host, object, list[str]], hypr: FakeHyprland
+):
+    _, window, calls = wired
+    events = attached(window)
+    window.on_minimized(True)  # type: ignore[attr-defined]
+    await settle()
+    events.closing.set()
+    await settle(LONG)
+    assert calls == []
 
 
 @pytest.mark.asyncio

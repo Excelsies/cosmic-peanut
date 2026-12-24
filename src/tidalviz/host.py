@@ -431,6 +431,12 @@ class Host:
         self._minimized = minimized
         self._follow_hidden()
 
+    def window_closing(self) -> None:
+        """On the loop: the window is about to go. A closed window reads as visible (no doubt
+        counts as hidden), which must not reload its page."""
+        if self._unload is not None:
+            self._unload.close()
+
     def _follow_hidden(self) -> None:
         if self._unload is not None:
             self._unload.set_hidden(self._minimized or not self._window_visible)

@@ -83,7 +83,7 @@ class HiddenUnload:
         self._timer = loop.call_at(since + seconds * SECOND_S, self._due)
 
     def close(self) -> None:
-        """The app is quitting: nothing is ended or reloaded from now on."""
+        """The window is closing or the app quitting: nothing is ended or reloaded from now on."""
         self._closed = True
         self.refresh()
         self._cancel_release()
