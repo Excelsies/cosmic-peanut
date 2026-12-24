@@ -255,6 +255,42 @@ async def test_an_install_still_fetching_keeps_the_process_and_a_failed_one_rele
 
 
 @pytest.mark.asyncio
+async def test_a_fetch_started_during_the_countdown_keeps_the_process(
+    start: Start, process: FakeProcess, http, monkeypatch: pytest.MonkeyPatch
+):
+    h = await start(delay=50)  # 1 s here: the fetch starts well inside it
+    gate = asyncio.Event()
+    fake_install(monkeypatch, h, gate)
+    shell = await shell_of(h, http)
+    h.set_window_visible(False)
+    await shell.send({"type": "install", "url": "bad"})
+    try:
+        await settle(SECOND * 75)
+        assert process.calls == []
+    finally:
+        gate.set()  # or the fetch thread holds the teardown
+    await shell.next_json("installResult")
+    await settle()
+    assert process.calls == ["end"]
+
+
+@pytest.mark.asyncio
+async def test_a_prompt_lost_while_hidden_lets_the_countdown_go_ahead(
+    host: Host, process: FakeProcess, http, monkeypatch: pytest.MonkeyPatch
+):
+    fake_install(monkeypatch, host)
+    shell = await shell_of(host, http)
+    await shell.send({"type": "install", "url": "owner/repo"})
+    await shell.next_json("installPrompt")
+    host.set_window_visible(False)
+    await settle(LONG)
+    assert process.calls == []
+    await shell.ws.close()
+    await settle()
+    assert process.calls == ["end"]
+
+
+@pytest.mark.asyncio
 async def test_a_prompt_lost_with_its_shell_holds_nothing(
     host: Host, process: FakeProcess, http, monkeypatch: pytest.MonkeyPatch
 ):
