@@ -394,6 +394,7 @@ class Host:
             "refreshHz": self._refresh_hz,
             "scale": self._scale,
             "hostUnloads": self._unload is not None,
+            "keepLoaded": self._keep_loaded,
             **self.media.hello_fields(),
         }
 
@@ -440,9 +441,14 @@ class Host:
             return True
         return await self._hyprland.confirm_hidden()
 
+    @property
+    def _keep_loaded(self) -> bool:
+        """This run unloads nothing: the developer is inspecting it, or it is being measured."""
+        return self.dev or self.bench is not None
+
     def _must_keep_the_page(self) -> bool:
         installing = self._fetching > 0 or self._install_prompt is not None
-        return self.dev or self.bench is not None or installing
+        return self._keep_loaded or installing
 
     def _refresh_unload(self) -> None:
         if self._unload is not None:

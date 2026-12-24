@@ -82,6 +82,7 @@ export function createApp(deps) {
   };
   let dev = false;
   let hostUnloads = false; // the host ends this web process itself when hidden (Linux)
+  let keepLoaded = false; // the host allows no unloading in this run (--dev, benchmarks)
   let refreshHz = 0; // the window's monitor; 0 = unknown
   let scale = 0; // its true scale; 0 = unknown
   let overlaysHidden = false;
@@ -485,6 +486,7 @@ export function createApp(deps) {
   /** Drop every plugin frame, to free their memory. Selection and settings stay. */
   function unload() {
     if (visible()) return; // shown, and the event is still on its way
+    if (!install.hidden) return; // the prompt is being read; answering it arms again
     unloaded = true;
     pluginHost.dispose();
   }
@@ -500,7 +502,7 @@ export function createApp(deps) {
       return;
     }
     hiddenSince ??= Date.now();
-    if (hostUnloads) return;
+    if (hostUnloads || keepLoaded) return;
     const s = settings.unloadHiddenSeconds;
     if (!unloaded && s > 0) unloadTimer = setTimeout(unload, Math.max(0, hiddenSince + s * 1000 - Date.now()));
   }
@@ -685,6 +687,7 @@ export function createApp(deps) {
     send({ type: "installConfirm", id: installId, accept });
     installId = null;
     install.hidden = true;
+    armUnload();
   }
 
   function toggleHud() {
@@ -796,6 +799,7 @@ export function createApp(deps) {
         activeSource = msg.activeSource;
         dev = msg.dev;
         hostUnloads = msg.hostUnloads;
+        keepLoaded = msg.keepLoaded;
         if (dev) for (const line of logLines.splice(0)) log(line);
         refreshHz = msg.refreshHz;
         scale = msg.scale;

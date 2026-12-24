@@ -221,7 +221,7 @@ Host → shell:
 
 | type | Fields |
 | --- | --- |
-| `hello` | `version: 1`, `pluginOrigin`, `visualizers: VizInfo[]`, `repos: RepoInfo[]`, `settings`, `sources: SourceInfo[]`, `activeSource`, `active: key \| null`, `dev: bool`, `hostUnloads: bool` (see "Free memory when hidden" below), `refreshHz` (the window's monitor; 0 = unknown, e.g. macOS), `scale` (that monitor's true scale, e.g. 1.5 where GTK 3 reports a `devicePixelRatio` of 2; read from Hyprland's `j/monitors` just before `hello`, snapped to 120ths; 0 = unknown: macOS, other desktops, Hyprland unreadable or `TIDALVIZ_HYPRLAND_VISIBILITY=0`), `transport: bool` (the active source implements the transport capability), `nowPlaying: NowPlaying \| null`, `queue: Queue \| null` (`Queue = { entries: QueueEntry[] }`, `QueueEntry = { title, artist, album, duration: number \| null, playable: bool }`, as in the `queue` message; the state a reloaded shell needs: the fields of the `nowPlaying` / `queue` messages below, without `type`; `null` when the source has no transport / no queue) |
+| `hello` | `version: 1`, `pluginOrigin`, `visualizers: VizInfo[]`, `repos: RepoInfo[]`, `settings`, `sources: SourceInfo[]`, `activeSource`, `active: key \| null`, `dev: bool`, `keepLoaded: bool` (nothing is unloaded in this run: `--dev` or a benchmark), `hostUnloads: bool` (see "Free memory when hidden" below), `refreshHz` (the window's monitor; 0 = unknown, e.g. macOS), `scale` (that monitor's true scale, e.g. 1.5 where GTK 3 reports a `devicePixelRatio` of 2; read from Hyprland's `j/monitors` just before `hello`, snapped to 120ths; 0 = unknown: macOS, other desktops, Hyprland unreadable or `TIDALVIZ_HYPRLAND_VISIBILITY=0`), `transport: bool` (the active source implements the transport capability), `nowPlaying: NowPlaying \| null`, `queue: Queue \| null` (`Queue = { entries: QueueEntry[] }`, `QueueEntry = { title, artist, album, duration: number \| null, playable: bool }`, as in the `queue` message; the state a reloaded shell needs: the fields of the `nowPlaying` / `queue` messages below, without `type`; `null` when the source has no transport / no queue) |
 | `visualizers` | `visualizers: VizInfo[]`, `repos: RepoInfo[]` (registry changed) |
 | `reload` | `key` — dev folder changed; hot-reload if active |
 | `manifestError` | `repo`, `errors: {path, message}[]` |
@@ -239,19 +239,26 @@ Host → shell:
 | `windowVisibility` | `visible: bool` — whether the window is on screen as far as the host can tell; sent after every `hello` and on every change. Only Hyprland (Linux) is watched (`tidalviz.hyprland`: socket2 events, then `j/clients` + `j/monitors`): hidden means no window of the host process is mapped on a monitor's active or open special workspace, and none is pinned, with no screencast seen running (only casts whose start the watcher saw while connected; Hyprland re-sends a session's start after every 500 ms pause in its frames). Everywhere else, and whenever Hyprland can't be read, it stays `true` (fail open; `TIDALVIZ_HYPRLAND_VISIBILITY=0` turns the watcher off). While `false` the host sends no frames. The shell treats the window as visible only when this and `document.visibilityState` both say so; either one hiding it pauses plugins (§5 `visibility`), the ready timeout and auto-cycle, and sends `visibility`. What happens after `unloadHiddenSeconds` of this: see below the table |
 
 **Free memory when hidden** (`unloadHiddenSeconds`, counted from when the window hid; a changed
-value applies at once; 0 = off). `hello.hostUnloads` says who does it:
+value applies at once; 0 = off). Nothing is unloaded in `--dev` or benchmark runs
+(`hello.keepLoaded`), nor while an install prompt is open. Hidden means what `windowVisibility`
+and the page report, or (Linux) that GTK says the window is minimized. GTK 3 is not told about
+minimizing on Wayland, so **on a Wayland desktop other than Hyprland the setting has no effect**.
+`hello.hostUnloads` says who does it:
 
 - `true` (Linux): the host. It ends the web process (`webkit_web_view_terminate_web_process`),
   after dropping the control clients itself (no watchdog, no disabled plugin, no error), and
   reloads the page when the window is shown; the new shell starts from `hello` as at launch.
   Hidden means the Hyprland watcher says so (asked once more right before; anything but a clear
-  "hidden" keeps the process) or GTK says the window is minimized. Not in `--dev` or benchmark
-  runs, nor while an install or update is being fetched or its prompt is open. No shell is
-  connected meanwhile: analysis pauses, `status` notices wait for the next shell, and playback,
-  settings and source changes go on. The shell runs no timer of its own.
+  "hidden" keeps the process; that last look is tried again 5, 15 and 45 s later, then left
+  until the next hide) or GTK says the window is minimized. Also not while an install or update
+  is being fetched. No shell is connected meanwhile: analysis pauses, and playback, settings and
+  source changes go on. Only the player's `status` notices (and the one about a missing saved
+  source) wait for the next shell; other messages are dropped. The shell runs no timer of its
+  own.
 - `false` (macOS, where ending the process needs a private call): the shell disposes every plugin
   frame (§5 `dispose`), keeping the selection and params, and loads the selection again, as a
-  first load, when the window is shown. No message announces it.
+  first load, when the window is shown. No message announces it. With the install prompt open it
+  waits for the answer, then unloads at once if the time is already up.
 
 `VizInfo = { key, repo, id, name, description, author, renderer, thumbnailUrl|null, params:
 ParamSpec[], values: ParamValues, disabled: bool, dev: bool, entryUrl, pageUrl }`

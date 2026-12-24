@@ -381,3 +381,32 @@ async def test_hidden_is_not_confirmed_without_the_events_that_would_undo_it(hyp
     hypr.clients = [client(21)]
     w = HyprlandWatcher(folder, PID, Changes())
     assert not await w.confirm_hidden()
+
+
+@pytest.mark.asyncio
+async def test_hidden_is_not_confirmed_while_a_screencast_runs(hypr, watch):
+    w, _ = watch()
+    w.start()
+    await until(lambda: hypr.listeners)
+    hypr.clients = [client(21)]
+    await hypr.emit("movewindowv2>>0x1,21,21")
+    await until(lambda: not w.visible)
+    assert await w.confirm_hidden()
+    await hypr.emit("screencast>>1,0")
+    await until(lambda: w.visible)
+    assert not await w.confirm_hidden()  # the reply alone still says hidden
+
+
+@pytest.mark.asyncio
+async def test_hidden_is_not_confirmed_once_the_event_socket_is_gone(hypr, folder: Path):
+    w = HyprlandWatcher(folder, PID, Changes(), backoff=(30.0,))
+    hypr.clients = [client(21)]
+    w.start()
+    try:
+        await until(lambda: not w.visible)
+        assert await w.confirm_hidden()
+        await hypr.hang_up()
+        await until(lambda: w.visible)  # noticed; the reconnect is 30 s away
+        assert not await w.confirm_hidden()
+    finally:
+        await w.stop()

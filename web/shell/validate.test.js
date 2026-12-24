@@ -209,3 +209,15 @@ describe("parseHostMessage: hello.hostUnloads", () => {
     for (const extra of [{}, { hostUnloads: false }, { hostUnloads: "true" }, { hostUnloads: 1 }]) expect(read(extra)).toBe(false);
   });
 });
+
+describe("parseHostMessage: hello.keepLoaded", () => {
+  it("is true only when the host says so", () => {
+    const base = { type: "hello", version: 1, pluginOrigin: "http://127.0.0.1:2", visualizers: [], repos: [], settings: {}, sources: [] };
+    const read = (/** @type {object} */ extra) => {
+      const m = parseHostMessage(JSON.stringify({ ...base, ...extra }));
+      return m?.type === "hello" && m.keepLoaded;
+    };
+    expect(read({ keepLoaded: true })).toBe(true);
+    for (const extra of [{}, { keepLoaded: false }, { keepLoaded: "true" }, { keepLoaded: 1 }]) expect(read(extra)).toBe(false);
+  });
+});

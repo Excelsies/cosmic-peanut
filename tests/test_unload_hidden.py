@@ -111,6 +111,18 @@ async def test_many_hide_show_cycles_end_and_reload_in_pairs(
     assert process.calls == ["end", "reload"] * 20
 
 
+@pytest.mark.asyncio
+async def test_a_second_hide_signal_does_not_restart_the_countdown(
+    start: Start, process: FakeProcess
+):
+    h = await start(delay=50)  # 1 s here
+    h.set_window_visible(False)
+    await settle(SECOND * 30)
+    h.set_window_minimized(True)
+    await settle(SECOND * 35)  # 65 since the first signal, 35 since the second
+    assert process.calls == ["end"]
+
+
 # --- the setting ----------------------------------------------------------------------------
 
 
@@ -165,6 +177,7 @@ async def test_a_changed_setting_does_nothing_once_ended(host: Host, process: Fa
     other = await shell_of(host, http, visible=False)  # any control client
     for seconds in (0, 1, 1000):
         await other.send({"type": "settings", "unloadHiddenSeconds": seconds})
+        await settle()  # each alone: a time already past would be due at once
     await settle(LONG)
     assert process.calls == ["end"]
     host.set_window_visible(True)

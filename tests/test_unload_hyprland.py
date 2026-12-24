@@ -1,6 +1,7 @@
 """The last look before the web process is ended: Hyprland is asked again, and anything but a
 clear "hidden" keeps the process (see `tests/unload_support.py`)."""
 
+import asyncio
 import os
 import shutil
 import sys
@@ -15,12 +16,26 @@ import pytest_asyncio
 from tests.test_host import GatedHyprland
 from tests.test_hyprland import client as hyprland_client
 from tests.test_hyprland_watcher import FakeHyprland
-from tests.unload_support import LONG, FakeProcess, Start, settle, shell_of
+from tests.unload_support import LONG, SECOND, FakeProcess, Start, settle, shell_of
 from tidalviz.host import Host
 
 pytest_plugins = ["tests.unload_support"]
 
 # --- the last look before ending (Hyprland) ----------------------------------------------------
+
+
+class FlakyHyprland(GatedHyprland):
+    """Hangs up without a reply on the next `failures` requests."""
+
+    failures = 0
+
+    async def _request(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        if not self.failures:
+            return await super()._request(r, w)
+        self.failures -= 1
+        await r.read(1024)
+        w.close()
+
 
 linux = pytest.mark.skipif(sys.platform != "linux", reason="Hyprland is Linux-only")
 
@@ -30,7 +45,7 @@ async def watched(
     start: Start, monkeypatch: pytest.MonkeyPatch
 ) -> AsyncIterator[tuple[Host, FakeHyprland]]:
     runtime = Path(tempfile.mkdtemp(prefix="xdg"))
-    hypr = GatedHyprland(runtime / "hypr" / "sig")
+    hypr = FlakyHyprland(runtime / "hypr" / "sig")
     hypr.gate.set()
     hypr.folder.mkdir(parents=True)
     hypr.clients = [hyprland_client(1, pid=os.getpid())]
@@ -119,3 +134,103 @@ async def test_off_while_the_last_look_is_pending_wins(
     hypr.gate.set()
     await settle(LONG)
     assert process.calls == []
+
+
+UNSPELLABLE = {"id": 0, "name": "?"}
+
+
+@linux
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("clients", "monitors"),
+    [
+        ([{**hyprland_client(21, pid=os.getpid()), "workspace": UNSPELLABLE}], None),
+        (None, [{"id": 0, "activeWorkspace": UNSPELLABLE}]),
+    ],
+    ids=["our-workspace", "every-monitor"],
+)
+async def test_a_reply_that_names_no_workspace_keeps_the_process(
+    watched: tuple[Host, FakeHyprland], process: FakeProcess, clients: Any, monitors: Any
+):
+    _, hypr = watched
+    await hide_in_hyprland(hypr)
+    hypr.clients = clients or hypr.clients
+    hypr.monitors = monitors or hypr.monitors
+    await settle(LONG)
+    assert process.calls == []
+
+
+@linux
+@pytest.mark.asyncio
+async def test_a_minimized_window_needs_no_word_from_hyprland(
+    watched: tuple[Host, FakeHyprland], process: FakeProcess
+):
+    h, _ = watched  # Hyprland goes on listing the window on a shown workspace
+    h.set_window_minimized(True)
+    await settle(LONG)
+    assert process.calls == ["end"]
+
+
+# --- a last look that fails is tried again, a few times ----------------------------------------
+
+LOOKS = 4  # the first and three more, 5, 15 and 45 (scaled) seconds apart
+ALL_TRIES = SECOND * (10 + 5 + 15 + 45) + 0.3
+
+
+@linux
+@pytest.mark.asyncio
+async def test_a_failed_last_look_is_tried_again(
+    watched: tuple[Host, FakeHyprland], process: FakeProcess
+):
+    _, hypr = watched
+    assert isinstance(hypr, FlakyHyprland)
+    await hide_in_hyprland(hypr)
+    hypr.failures = 1
+    await settle(LONG)
+    assert hypr.failures == 0 and process.calls == ["end"]
+
+
+@linux
+@pytest.mark.asyncio
+async def test_the_tries_are_bounded_and_the_next_hide_has_them_again(
+    watched: tuple[Host, FakeHyprland], process: FakeProcess
+):
+    h, hypr = watched
+    assert isinstance(hypr, FlakyHyprland)
+    await hide_in_hyprland(hypr)
+    hypr.failures = 100
+    await settle(ALL_TRIES)
+    assert 100 - hypr.failures == LOOKS and process.calls == []
+    await settle(SECOND * 60)
+    assert 100 - hypr.failures == LOOKS
+    h.set_window_visible(True)
+    h.set_window_visible(False)
+    hypr.failures = 0
+    await settle(LONG)
+    assert process.calls == ["end"]
+
+
+@linux
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by", ["show", "off", "quit"])
+async def test_show_off_and_quit_stop_the_tries(
+    watched: tuple[Host, FakeHyprland], process: FakeProcess, http, by: str
+):
+    h, hypr = watched
+    assert isinstance(hypr, FlakyHyprland)
+    # a connected shell has its monitor polled, which asks Hyprland too
+    shell = await shell_of(h, http, visible=False) if by == "off" else None
+    await hide_in_hyprland(hypr)
+    hypr.failures = 100
+    await settle(SECOND * 10)  # past the first look
+    assert hypr.failures < 100
+    if by == "show":
+        h.set_window_visible(True)
+    elif shell is not None:
+        await shell.send({"type": "settings", "unloadHiddenSeconds": 0})
+    else:
+        await h.stop()
+    await settle()
+    left = hypr.failures
+    await settle(ALL_TRIES)
+    assert hypr.failures == left and process.calls == []
