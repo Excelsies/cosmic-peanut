@@ -250,8 +250,8 @@ Wayland, so **on a Wayland desktop other than Hyprland the setting has no effect
   after dropping the control clients itself (no watchdog, no disabled plugin, no error), and
   reloads the page when the window is shown; the new shell starts from `hello` as at launch.
   Hidden means the Hyprland watcher says so (asked once more right before; anything but a clear
-  "hidden" keeps the process; that last look is tried again 5, 15 and 45 s later, then left
-  until the next hide) or GTK says the window is minimized. Also not while an install or update
+  "hidden" keeps the process; that last look is tried again after waits of 5, 15 and 45 s, one
+  after the other, then left until the next hide) or GTK says the window is minimized. Also not while an install or update
   is being fetched. No shell is connected meanwhile: analysis pauses, and playback, settings and
   source changes go on. Only the player's `status` notices (and the one about a missing saved
   source) wait for the next shell; other messages are dropped. The shell runs no timer of its
