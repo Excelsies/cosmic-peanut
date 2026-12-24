@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import shutil
 import sys
@@ -1307,24 +1308,56 @@ async def test_a_move_to_a_monitor_with_another_scale_is_told_to_the_shell(
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform != "linux", reason="Hyprland is Linux-only")
-async def test_a_new_refresh_rate_asks_for_the_scale_again(
+async def test_a_new_scale_with_no_event_and_no_new_refresh_rate_is_found_while_shown(
     tmp_path: Path, window: FakeWindow, http, monkeypatch: pytest.MonkeyPatch
 ):
-    """A window dragged to another monitor may post no Hyprland event; the stats tick sees the
-    new monitor's refresh rate."""
+    """`hyprctl keyword monitor`, or a drag between two monitors of one rate, may post nothing.
+    A hidden window asks nothing."""
     monkeypatch.setattr("tidalviz.host.STATS_INTERVAL_S", 0.05)
     async with scaled_hyprland(monkeypatch) as hypr:
         h = await started_host(tmp_path, window, watch_hyprland=True)
         try:
             shell = await connect(h, http)
             await shell.next_json("hello")
-            await asyncio.sleep(0.2)  # ticks at 60 Hz
-            hypr.clients = [hyprland_client(4, **ON_SECOND)]  # no event
-            window.hz = 30.0
-            async with asyncio.timeout(2.0):
+            await asyncio.sleep(0.8)  # the first looks and reads are over
+            hypr.clients = [hyprland_client(4, **ON_SECOND)]  # no event, still 60 Hz
+            async with asyncio.timeout(1.0):
                 while (await shell.next_json("display"))["scale"] != 1.5:
                     pass
+            h.set_window_visible(False)
+            await asyncio.sleep(0.2)
+            asked = len(hypr.requests)
+            await asyncio.sleep(0.3)
+            assert len(hypr.requests) == asked
         finally:
+            await h.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="Hyprland is Linux-only")
+async def test_a_hung_hyprland_holds_neither_hello_nor_the_stats_tick(
+    tmp_path: Path,
+    window: FakeWindow,
+    http,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    """Each read waits `SCALE_WAIT_S` (0.25 s), not the watcher's 2 s a request."""
+    monkeypatch.setattr("tidalviz.host.STATS_INTERVAL_S", 0.05)
+    caplog.set_level(logging.DEBUG, logger="tidalviz.host")
+    async with scaled_hyprland(monkeypatch, GatedHyprland) as hypr:  # never answers
+        h = await started_host(tmp_path, window, watch_hyprland=True)
+        try:
+            async with asyncio.timeout(1.5):
+                shell = await connect(h, http)
+                assert (await shell.next_json("hello"))["scale"] == 0
+            assert "Hyprland did not answer" in caplog.text
+            async with asyncio.timeout(1.5):  # unbounded: one tick in 2 s
+                for _ in range(3):
+                    await shell.next_json("stats")
+        finally:
+            assert isinstance(hypr, GatedHyprland)
+            hypr.gate.set()  # let its handlers finish
             await h.stop()
 
 

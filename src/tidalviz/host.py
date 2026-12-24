@@ -54,7 +54,7 @@ EARLY_CLICK_INTERVAL_S = 0.1
 MAX_NOTICES = 20  # statuses kept for a shell that has not connected yet
 RECOVER_INTERVAL_S = 60.0  # a web view that keeps failing after a reload must not loop
 STATS_INTERVAL_S = 1.0
-SCALE_WAIT_S = 0.25  # `hello` never waits longer for Hyprland (it answers in milliseconds)
+SCALE_WAIT_S = 0.25  # `hello` and the stats tick never wait longer for Hyprland's scale
 MONITOR_READS_S = (0.0, 0.05, 0.15, 0.4)  # after a show or a move: the pause before each
 # System Settings → Privacy & Security → Screen & System Audio Recording (process taps).
 # Linux has no such permission (PipeWire capture is unrestricted), so there is nothing to open.
@@ -387,10 +387,7 @@ class Host:
     async def _greet(self, client: TextSocket) -> None:
         apps = await asyncio.to_thread(audio_apps)
         if self._hyprland is not None:  # the first plugin is created on hello: its size cap
-            with contextlib.suppress(TimeoutError):
-                async with asyncio.timeout(SCALE_WAIT_S):
-                    await self._hyprland.read_scale()
-            self._scale = self._hyprland.scale
+            self._scale = await self._read_scale(self._hyprland)
         await self.servers.control.send_json(client, self.hello(apps))
         await self.servers.control.send_json(client, self._window_visibility())
         notices, self._notices = self._notices, []
@@ -635,6 +632,16 @@ class Host:
             if self.servers.control.client_count:
                 await self._follow_display()
 
+    async def _read_scale(self, hyprland: "HyprlandWatcher") -> float:
+        """Ask Hyprland, waiting at most `SCALE_WAIT_S`; else the last known scale. A read costs
+        under 1 ms of CPU, so the stats tick does one while the window is shown."""
+        try:
+            async with asyncio.timeout(SCALE_WAIT_S):
+                return await hyprland.read_scale()
+        except TimeoutError:
+            log.debug("Hyprland did not answer within %s s", SCALE_WAIT_S)
+            return hyprland.scale
+
     async def _follow_display(self) -> None:
         """The window may have moved to another monitor: the shell caps fps on a slow one and
         the canvas size on a fractionally scaled one. Not while hidden: Hyprland parks a hidden
@@ -644,10 +651,8 @@ class Host:
             return
         hz = self.window.refresh_hz()
         scale = self._scale
-        if self._hyprland is not None:
-            if hz != self._refresh_hz:  # moved, maybe without an event (a drag)
-                await self._hyprland.read_scale()
-            scale = self._hyprland.scale
+        if self._hyprland is not None:  # a move or a new scale may post no event: ask
+            scale = await self._read_scale(self._hyprland)
         if (hz, scale) != (self._refresh_hz, self._scale):
             self._refresh_hz, self._scale = hz, scale
             await self.servers.control.broadcast_json(
