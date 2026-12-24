@@ -240,9 +240,10 @@ Host → shell:
 
 **Free memory when hidden** (`unloadHiddenSeconds`, counted from when the window hid; a changed
 value applies at once; 0 = off). Nothing is unloaded in `--dev` or benchmark runs
-(`hello.keepLoaded`), nor while an install prompt is open. Hidden means what `windowVisibility`
-and the page report, or (Linux) that GTK says the window is minimized. GTK 3 is not told about
-minimizing on Wayland, so **on a Wayland desktop other than Hyprland the setting has no effect**.
+(`hello.keepLoaded`), nor while an install prompt is open. On macOS, hidden means what
+`windowVisibility` and the page report; on Linux, that the Hyprland watcher says so or GTK says the
+window is minimized (the page's `visibility` is not used). GTK 3 is not told about minimizing on
+Wayland, so **on a Wayland desktop other than Hyprland the setting has no effect**.
 `hello.hostUnloads` says who does it:
 
 - `true` (Linux): the host. It ends the web process (`webkit_web_view_terminate_web_process`),
