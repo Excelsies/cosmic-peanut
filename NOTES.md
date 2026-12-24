@@ -3,6 +3,48 @@
 Newest first within each milestone. Numbers are from the dev machine unless stated
 (Apple M4 Pro, macOS 26.6) — the PRD's reference machine is an M1 MacBook Air.
 
+## Drawing at the monitor's real scale (2026-12-24)
+
+On Hyprland, Auto and the lower qualities cap the canvas at the monitor's real scale instead of
+GTK's rounded-up one: 3840x2160 instead of 5120x2880 on DP-1 (scale 1.5). High keeps the full size.
+HDMI-A-1 (scale 1) draws 2560x1440 either way.
+
+Measured on screen, one session per monitor, machine in use and swapping:
+
+| | DP-1, Auto | DP-1, High | HDMI-A-1, Auto and High |
+| --- | --- | --- | --- |
+| Bars, GPU memory web + host | 866-977 MiB | 1211 MiB | 435 MiB |
+| Undertow | 1258 MiB | 1388 MiB | 609 MiB |
+| Laminar | 1186-1198 MiB | 1226 MiB | 574 MiB |
+| Steady state | 31 fps, p99 33 ms | same | 60 fps, p99 18-19 ms |
+
+- **High is not the old version:** it draws the old canvas size, on a branch that also frees memory
+  when hidden. The saving differs widely between visualizers, and two Bars readings on Auto differ
+  by 111 MiB.
+- **Dropped frames:** one in 13 readings on DP-1, none on HDMI-A-1.
+- **Whole app against the version without this and the hidden unload**, hidden windows, two runs
+  each, regular memory (Pss_Anon + SwapPss) / GPU. DP-1 is emulated here by its pixel sizes:
+
+  | | Before | After |
+  | --- | --- | --- |
+  | 2560x1440, web process ended | 294-304 MB / 435-469 MiB | 108-118 MB / 88 MiB |
+  | DP-1 sizes, web process ended | 298-318 MB / 1046-1104 MiB | 118-120 MB / 240 MiB |
+  | 2560x1440, Bars shown | 204-206 MB / 324-341 MiB | 206-208 MB / 325-341 MiB |
+  | DP-1 sizes, Bars shown | 194-198 MB / 1061 MiB | 190-198 MB / 884 MiB |
+
+- **Switching** (20 switches; DP-1 has two runs, the second with a warm shader cache):
+
+  | | DP-1 | HDMI-A-1 |
+  | --- | --- | --- |
+  | `getContext`, median / max ms | 1 / 6 and 1 / 11 | 1 / 6 |
+  | Worst gap while loading, median / max ms | 80 / 369 and 40 / 93 | 20 / 59 |
+  | New plugin's missed frames in 20 fades | 13 and 20 | 4 |
+
+  The first DP-1 run's long gaps are in `linkProgram` (124-339 ms for Blaze, Tie-Dye, Skull Trip,
+  Eclipse and Marbling, 1-14 ms in the other DP-1 runs), only for plugins that test copy had never
+  loaded. That fits a cold shader cache; no cold run was made on purpose to prove it. So the first
+  load of a visualizer on a machine can still freeze the picture for 0.1-0.4 s.
+
 ## Visualizer switch, measured on screen (2026-12-23)
 
 `tools.footprint` with the window visible, sound off, built-in list stepped with `n`; 140 switches on
@@ -29,8 +71,9 @@ are approximate; the pattern held in all seven runs. Shader cache warm unless st
   HDMI-A-1 once both run at 60. With `ease` on both layers the combined coverage fell to 0.75 at
   440 ms.
 - **Ruled out:** quality-controller resizes after a switch (0 in 140) and removing the old iframe.
-- **DP-1 draws 1.78x the panel's pixels:** GTK 3 has no fractional scale, so scale 1.5 becomes
-  `dpr` 2 and Hyprland scales the result down.
+- **DP-1 drew 1.78x the panel's pixels:** GTK 3 has no fractional scale, so scale 1.5 becomes
+  `dpr` 2 and Hyprland scales the result down. Auto now draws the panel's own pixels; see "Drawing
+  at the monitor's real scale".
 
 **What changed**
 - **No wait in `getContext`:** the host sets `ANGLE_FEATURE_OVERRIDES_ENABLED` to
@@ -257,6 +300,11 @@ spike (`.tmp/player-spike`, throwaway) before this was written:
   | 3840x2160 | Undertow | 88 MB / 466 MiB | 0 / 0 | 349 (437) ms |
 
   The host keeps its own GPU memory (72-168 MiB, by window size). No audio gap over 60 ms.
+- **On screen** (2026-12-24, 5 s setting, three long hides per monitor): each ended the web process
+  and reloaded once on show, at the right canvas size. What stayed was the host's: 98-114 MiB of GPU
+  memory on DP-1, but 212 on HDMI-A-1, where it rose from 72 on hiding. The cause of that rise is
+  not known; the test hides a window by moving it to a special workspace. Time to the first draw was
+  not recorded on screen.
 - **The host limits itself to four malloc arenas** (`memory.limit_arenas`, glibc only; a user's
   `MALLOC_ARENA_MAX` wins). Without a limit the host grows with every page load: each of its threads
   gets an arena of its own (24 in all) and freed memory stays there, which `malloc_trim` hands back
