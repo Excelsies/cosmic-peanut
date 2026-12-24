@@ -41,6 +41,7 @@ from tidalviz.plugins.registry import PendingInstall
 from tidalviz.server.runner import DEFAULT_WEB_DIR, HostServers
 from tidalviz.settings import Settings
 from tidalviz.transport.control import HANG_AFTER_S, TextSocket
+from tidalviz.unload import HiddenUnload, WebProcess
 
 if TYPE_CHECKING:
     from tidalviz.hyprland import HyprlandWatcher
@@ -54,6 +55,7 @@ EARLY_CLICK_INTERVAL_S = 0.1
 MAX_NOTICES = 20  # statuses kept for a shell that has not connected yet
 RECOVER_INTERVAL_S = 60.0  # a web view that keeps failing after a reload must not loop
 STATS_INTERVAL_S = 1.0
+SCALE_WAIT_S = 0.25  # `hello` and the stats tick never wait longer for Hyprland's scale
 MONITOR_READS_S = (0.0, 0.05, 0.15, 0.4)  # after a show or a move: the pause before each
 # System Settings → Privacy & Security → Screen & System Audio Recording (process taps).
 # Linux has no such permission (PipeWire capture is unrestricted), so there is nothing to open.
@@ -67,6 +69,7 @@ SHELL_SETTINGS = (
     "quality",
     "reduceFlashing",
     "autoCycleSeconds",
+    "unloadHiddenSeconds",
     "hudVisible",
     "photosensitivityNoticeSeen",
     "transparent",
@@ -147,6 +150,7 @@ class Host:
         open_url: Callable[[str], None] = open_url,
         bench_key: str | None = None,
         watch_hyprland: bool = False,
+        web_process: WebProcess | None = None,
     ) -> None:
         root.mkdir(parents=True, exist_ok=True)
         self.settings = Settings(root / "settings.json")
@@ -182,6 +186,7 @@ class Host:
         self._last_recover = -RECOVER_INTERVAL_S
         self._throttled: bool | None = None
         self._refresh_hz = 0.0
+        self._scale = 0.0  # the window's monitor's true scale (Hyprland), 0 = unknown
         self._tasks: set[asyncio.Future[Any]] = set()
         self._monitor_reads_left = 0
         self._monitor_task: asyncio.Future[Any] | None = None
@@ -204,6 +209,19 @@ class Host:
         self._window_visible = True
         self._watch_hyprland = watch_hyprland
         self._hyprland: HyprlandWatcher | None = None  # imported on Linux only
+        self._minimized = False  # as GTK reports it; no frames are held back for it
+        self._fetching = 0  # installs and updates not yet at their trust prompt
+        self._install_prompt: str | None = None  # the prompt the shell is showing
+        # Where the host can end the web process of a hidden window, it does the unloading.
+        self._unload: HiddenUnload | None = None
+        if web_process is not None:
+            self._unload = HiddenUnload(
+                web_process,
+                seconds=lambda: self.settings.data["unloadHiddenSeconds"],
+                blocked=self._must_keep_the_page,
+                confirm_hidden=self._still_hidden,
+                before_end=self.servers.control.release,
+            )
 
     # --- lifecycle ------------------------------------------------------------------------
 
@@ -262,6 +280,8 @@ class Host:
             await asyncio.to_thread(self.settings.close)  # flush even if a step above raised
 
     async def _stop_parts(self) -> None:
+        if self._unload is not None:
+            self._unload.close()
         if self._hyprland is not None:
             await self._hyprland.stop()
         if self._stats_task is not None:
@@ -372,6 +392,9 @@ class Host:
             "active": s["active"],
             "dev": self.dev,
             "refreshHz": self._refresh_hz,
+            "scale": self._scale,
+            "hostUnloads": self._unload is not None,
+            "keepLoaded": self._keep_loaded,
             **self.media.hello_fields(),
         }
 
@@ -382,6 +405,8 @@ class Host:
 
     async def _greet(self, client: TextSocket) -> None:
         apps = await asyncio.to_thread(audio_apps)
+        if self._hyprland is not None:  # the first plugin is created on hello: its size cap
+            self._scale = await self._read_scale(self._hyprland)
         await self.servers.control.send_json(client, self.hello(apps))
         await self.servers.control.send_json(client, self._window_visibility())
         notices, self._notices = self._notices, []
@@ -399,6 +424,41 @@ class Host:
         self._spawn(self.servers.control.broadcast_json(self._window_visibility()))
         if visible:
             self._read_monitor_soon()
+        self._follow_hidden()
+
+    def set_window_minimized(self, minimized: bool) -> None:
+        """On the loop: GTK says the window was minimized or restored."""
+        self._minimized = minimized
+        self._follow_hidden()
+
+    def window_closing(self) -> None:
+        """On the loop: the window is about to go. A closed window reads as visible (no doubt
+        counts as hidden), which must not reload its page."""
+        if self._unload is not None:
+            self._unload.close()
+
+    def _follow_hidden(self) -> None:
+        if self._unload is not None:
+            self._unload.set_hidden(self._minimized or not self._window_visible)
+
+    async def _still_hidden(self) -> bool:
+        """Asked right before the web process is ended; any doubt means visible."""
+        if self._minimized or self._hyprland is None:
+            return True
+        return await self._hyprland.confirm_hidden()
+
+    @property
+    def _keep_loaded(self) -> bool:
+        """This run unloads nothing: the developer is inspecting it, or it is being measured."""
+        return self.dev or self.bench is not None
+
+    def _must_keep_the_page(self) -> bool:
+        installing = self._fetching > 0 or self._install_prompt is not None
+        return self._keep_loaded or installing
+
+    def _refresh_unload(self) -> None:
+        if self._unload is not None:
+            self._unload.refresh()
 
     def _window_visibility(self) -> dict[str, Any]:
         return {"type": "windowVisibility", "visible": self._window_visible}
@@ -432,6 +492,9 @@ class Host:
                 self.pipeline.resume()
             else:
                 self.pipeline.pause()
+        if not n and self._install_prompt is not None:  # the prompt went with its page
+            self._install_prompt = None
+            self._refresh_unload()
 
     def _on_message(self, client: TextSocket, msg: dict[str, Any]) -> None:
         if self.bench is not None:
@@ -455,6 +518,7 @@ class Host:
                 self._spawn(self._broadcast_visualizers())
             case "settings":
                 self.settings.update({k: v for k, v in msg.items() if k in SHELL_SETTINGS})
+                self._refresh_unload()
             case "install":
                 self._spawn(self._prompt(self.registry.prepare_install, msg["url"]))
             case "update":
@@ -605,7 +669,7 @@ class Host:
             await asyncio.sleep(STATS_INTERVAL_S)
             if self.servers.control.client_count:
                 await self.media.tick()
-                await self._follow_refresh_rate()
+                await self._follow_display()
                 stats = self.stats()
                 if self.bench is not None:
                     self.bench.add(stats)
@@ -624,18 +688,34 @@ class Host:
             await asyncio.sleep(MONITOR_READS_S[-self._monitor_reads_left])
             self._monitor_reads_left -= 1
             if self.servers.control.client_count:
-                await self._follow_refresh_rate()
+                await self._follow_display()
 
-    async def _follow_refresh_rate(self) -> None:
-        """The window may have moved to another monitor; the shell caps fps on a slow one.
-        Not while hidden: Hyprland parks a hidden window on whichever monitor has focus, and a
-        cap taken from there would outlast the return."""
+    async def _read_scale(self, hyprland: "HyprlandWatcher") -> float:
+        """Ask Hyprland, waiting at most `SCALE_WAIT_S`; else the last known scale. A read costs
+        under 1 ms of CPU, so the stats tick does one while the window is shown."""
+        try:
+            async with asyncio.timeout(SCALE_WAIT_S):
+                return await hyprland.read_scale()
+        except TimeoutError:
+            log.debug("Hyprland did not answer within %s s", SCALE_WAIT_S)
+            return hyprland.scale
+
+    async def _follow_display(self) -> None:
+        """The window may have moved to another monitor: the shell caps fps on a slow one and
+        the canvas size on a fractionally scaled one. Not while hidden: Hyprland parks a hidden
+        window on whichever monitor has focus, and a cap taken from there would outlast the
+        return."""
         if not self._window_visible:
             return
         hz = self.window.refresh_hz()
-        if hz != self._refresh_hz:
-            self._refresh_hz = hz
-            await self.servers.control.broadcast_json({"type": "display", "refreshHz": hz})
+        scale = self._scale
+        if self._hyprland is not None:  # a move or a new scale may post no event: ask
+            scale = await self._read_scale(self._hyprland)
+        if (hz, scale) != (self._refresh_hz, self._scale):
+            self._refresh_hz, self._scale = hz, scale
+            await self.servers.control.broadcast_json(
+                {"type": "display", "refreshHz": hz, "scale": scale}
+            )
 
     # --- installs (blocking registry work runs in a thread) --------------------------------
 
@@ -693,12 +773,23 @@ class Host:
 
     async def _prompt(self, prepare: Callable[[str], PendingInstall], arg: str) -> None:
         """Fetch + validate, then show the trust prompt (install and update share this)."""
+        self._fetching += 1
+        self._refresh_unload()
+        try:
+            await self._fetch_and_prompt(prepare, arg)
+        finally:
+            self._fetching -= 1
+            self._refresh_unload()
+
+    async def _fetch_and_prompt(self, prepare: Callable[[str], PendingInstall], arg: str) -> None:
         try:
             pending = await asyncio.to_thread(prepare, arg)
         except Exception as e:  # user-facing boundary: report, don't crash the loop
             log.warning("install of %s failed: %s", arg, e)
             await self._send_all({"type": "installResult", "id": "", "ok": False, "error": str(e)})
             return
+        if self.servers.control.client_count:
+            self._install_prompt = pending.id
         await self._send_all(
             {
                 "type": "installPrompt",
@@ -710,6 +801,14 @@ class Host:
         )
 
     async def _confirm(self, pending_id: str, accept: bool) -> None:
+        try:
+            await self._answer_install(pending_id, accept)
+        finally:
+            if self._install_prompt == pending_id:
+                self._install_prompt = None
+                self._refresh_unload()
+
+    async def _answer_install(self, pending_id: str, accept: bool) -> None:
         if not accept:
             await asyncio.to_thread(self.registry.cancel_install, pending_id)
             await self._send_all(

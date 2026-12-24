@@ -283,3 +283,19 @@ def test_writer_survives_a_non_exception_failure(tmp_path: Path, caplog: Any):
     s.close()
     assert json.loads(path.read_text())["quality"] == "battery"
     assert any("Boom" in r.getMessage() or r.exc_info for r in caplog.records)
+
+
+def test_unload_hidden_seconds_defaults_to_five_minutes_for_a_file_without_it(tmp_path: Path):
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"autoCycleSeconds": 30}))
+    assert Settings(path).data["unloadHiddenSeconds"] == 300
+
+
+def test_unload_hidden_seconds_is_whole_seconds_up_to_a_day(tmp_path: Path):
+    path = tmp_path / "settings.json"
+    s = Settings(path)
+    for bad in (-1, 86_401, 60.5, 60.0, "60", True, None):
+        assert s.update({"unloadHiddenSeconds": bad}) == {}, bad
+    for good in (0, 1, 86_400):
+        assert s.update({"unloadHiddenSeconds": good}) == {"unloadHiddenSeconds": good}
+        assert Settings(path).data["unloadHiddenSeconds"] == good

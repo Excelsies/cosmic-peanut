@@ -169,3 +169,29 @@ def test_hot_reload_swaps_in_the_edited_plugin(running: RunningHost, page: Page,
     main.write_text('document.title = "version 2";\nexport default () => ({ frame() {} });\n')
     # The shell loads the edited plugin in a fresh iframe and swaps it in once ready.
     wait_for(page, lambda: any(f.title() == "version 2" for f in page.frames[1:]))
+
+
+def test_a_hidden_window_unloads_the_visualizer_and_loads_it_again_when_shown(
+    running: RunningHost, page: Page
+):
+    running.host.settings.update({"unloadHiddenSeconds": 2})
+    open_shell(running, page)
+    key = running.host.settings.data["active"]
+
+    def show(visible: bool) -> None:
+        running.loop.call_soon_threadsafe(running.host.set_window_visible, visible)
+
+    def frames() -> int:
+        return page.locator("#stage iframe").count()
+
+    show(False)
+    wait_for(page, lambda: frames() == 0)
+    running.seen.clear()
+    page.wait_for_timeout(1500)  # nothing comes back while hidden
+    assert frames() == 0
+    assert not [m for m in running.seen if m["type"] in ("pluginError", "select", "perf")]
+    show(True)
+    wait_for(page, lambda: (p := running.last("perf")) is not None and p["key"] == key)
+    assert frames() == 1 and page.locator("#error").is_hidden()
+    assert running.host.settings.data["active"] == key
+    assert not next(v for v in running.host.visualizers() if v["key"] == key)["disabled"]

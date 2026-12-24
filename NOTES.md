@@ -3,6 +3,48 @@
 Newest first within each milestone. Numbers are from the dev machine unless stated
 (Apple M4 Pro, macOS 26.6) — the PRD's reference machine is an M1 MacBook Air.
 
+## Drawing at the monitor's real scale (2026-12-24)
+
+On Hyprland, Auto and the lower qualities cap the canvas at the monitor's real scale instead of
+GTK's rounded-up one: 3840x2160 instead of 5120x2880 on DP-1 (scale 1.5). High keeps the full size.
+HDMI-A-1 (scale 1) draws 2560x1440 either way.
+
+Measured on screen, one session per monitor, machine in use and swapping:
+
+| | DP-1, Auto | DP-1, High | HDMI-A-1, Auto and High |
+| --- | --- | --- | --- |
+| Bars, GPU memory web + host | 866-977 MiB | 1211 MiB | 435 MiB |
+| Undertow | 1258 MiB | 1388 MiB | 609 MiB |
+| Laminar | 1186-1198 MiB | 1226 MiB | 574 MiB |
+| Steady state | 31 fps, p99 33 ms | same | 60 fps, p99 18-19 ms |
+
+- **High is not the old version:** it draws the old canvas size, on a branch that also frees memory
+  when hidden. The saving differs widely between visualizers, and two Bars readings on Auto differ
+  by 111 MiB.
+- **Dropped frames:** one in 13 readings on DP-1, none on HDMI-A-1.
+- **Whole app against the version without this and the hidden unload**, hidden windows, two runs
+  each, regular memory (Pss_Anon + SwapPss) / GPU. DP-1 is emulated here by its pixel sizes:
+
+  | | Before | After |
+  | --- | --- | --- |
+  | 2560x1440, web process ended | 294-304 MB / 435-469 MiB | 108-118 MB / 88 MiB |
+  | DP-1 sizes, web process ended | 298-318 MB / 1046-1104 MiB | 118-120 MB / 240 MiB |
+  | 2560x1440, Bars shown | 204-206 MB / 324-341 MiB | 206-208 MB / 325-341 MiB |
+  | DP-1 sizes, Bars shown | 194-198 MB / 1061 MiB | 190-198 MB / 884 MiB |
+
+- **Switching** (20 switches; DP-1 has two runs, the second with a warm shader cache):
+
+  | | DP-1 | HDMI-A-1 |
+  | --- | --- | --- |
+  | `getContext`, median / max ms | 1 / 6 and 1 / 11 | 1 / 6 |
+  | Worst gap while loading, median / max ms | 80 / 369 and 40 / 93 | 20 / 59 |
+  | New plugin's missed frames in 20 fades | 13 and 20 | 4 |
+
+  The first DP-1 run's long gaps are in `linkProgram` (124-339 ms for Blaze, Tie-Dye, Skull Trip,
+  Eclipse and Marbling, 1-14 ms in the other DP-1 runs), only for plugins that test copy had never
+  loaded. That fits a cold shader cache; no cold run was made on purpose to prove it. So the first
+  load of a visualizer on a machine can still freeze the picture for 0.1-0.4 s.
+
 ## Visualizer switch, measured on screen (2026-12-23)
 
 `tools.footprint` with the window visible, sound off, built-in list stepped with `n`; 140 switches on
@@ -29,8 +71,9 @@ are approximate; the pattern held in all seven runs. Shader cache warm unless st
   HDMI-A-1 once both run at 60. With `ease` on both layers the combined coverage fell to 0.75 at
   440 ms.
 - **Ruled out:** quality-controller resizes after a switch (0 in 140) and removing the old iframe.
-- **DP-1 draws 1.78x the panel's pixels:** GTK 3 has no fractional scale, so scale 1.5 becomes
-  `dpr` 2 and Hyprland scales the result down.
+- **DP-1 drew 1.78x the panel's pixels:** GTK 3 has no fractional scale, so scale 1.5 becomes
+  `dpr` 2 and Hyprland scales the result down. Auto now draws the panel's own pixels; see "Drawing
+  at the monitor's real scale".
 
 **What changed**
 - **No wait in `getContext`:** the host sets `ANGLE_FEATURE_OVERRIDES_ENABLED` to
@@ -239,6 +282,88 @@ spike (`.tmp/player-spike`, throwaway) before this was written:
 - **Checked on a real sink** (`pulsesink:tidalviz_test`, a temporary null sink, default sink
   verified unchanged): the stream linked to the null sink only, position tracked wall time
   (1.97 s after 2.0 s), the click grid played.
+
+## Free memory when hidden (2026-12-23; host memory 2026-12-24)
+
+- **Linux ends the web process, macOS unloads the plugins.** Disposing the plugin iframes left
+  Bars' GPU memory in place; ending the process frees all of the web process's memory, with public
+  API. macOS would need a private call, so it keeps the shell-side unload (docs/protocols.md §4).
+- **Measured** (NVIDIA, hidden window, real Hyprland watcher, 5 s setting, player playing to a
+  fake sink, 25 returns per run; RAM is Pss_Anon + SwapPss of the web process, GPU is its
+  `nvidia-smi pmon` figure):
+
+  | Drawn | Visualizer | Web RAM / GPU shown | While ended | First draw after show, median (max) |
+  | --- | --- | --- | --- | --- |
+  | 2560x1440 | Bars | 70 MB / 253 MiB | 0 / 0 | 296 (519) ms |
+  | 2561x1440 | Undertow | 100 MB / 324 MiB | 0 / 0 | 352 (447) ms |
+  | 3840x2160 | Bars | 67 MB / 532 MiB | 0 / 0 | 387 (571) ms |
+  | 3840x2160 | Undertow | 88 MB / 466 MiB | 0 / 0 | 349 (437) ms |
+
+  The host keeps its own GPU memory (72-168 MiB, by window size). No audio gap over 60 ms.
+- **On screen** (2026-12-24, 5 s setting, three long hides per monitor): each ended the web process
+  and reloaded once on show, at the right canvas size. What stayed was the host's: 98-114 MiB of GPU
+  memory on DP-1, but 212 on HDMI-A-1, where it rose from 72 on hiding. The cause of that rise is
+  not known; the test hides a window by moving it to a special workspace. Time to the first draw was
+  not recorded on screen.
+- **The host limits itself to four malloc arenas** (`memory.limit_arenas`, glibc only; a user's
+  `MALLOC_ARENA_MAX` wins). Without a limit the host grows with every page load: each of its threads
+  gets an arena of its own (24 in all) and freed memory stays there, which `malloc_trim` hands back
+  only in part. The threads are mostly the asyncio default executor serving static files (8 to 28).
+  Over 60 returns glibc's free bytes go from 40 to 82 MB while bytes in use rise 5 MB. Capping the
+  executor at 4 threads leaves 24 arenas and about 60% of the growth. 2 s after ending the web
+  process the host also trims (about 1 ms).
+- **Host memory** (Pss_Anon + SwapPss, one run each unless noted, hidden window, 1 s setting, player
+  playing; "before" is the same tree without the arena limit and the trim):
+
+  | | Before | After |
+  | --- | --- | --- |
+  | Start-up, 2560x1440 | 101 MB | 91-103 MB |
+  | Shown for 12 s | 116-118 MB | 98-119 MB |
+  | 2560x1440, hidden after 1 / 30 / 60 / 85 returns | 114 / 156 / 166 / 175 MB | 97 / 105 / 111 / 115 MB |
+  | 3840x2160, hidden after 25 returns | 164 MB | 91 MB |
+  | Three minutes shown, a switch every 10 s, at the end (3 runs each) | 108-122 MB | 98-118 MB |
+
+  The saving shows over hides and shows; three minutes shown show little of it. First draw after a
+  show, median (max): 252 (292) before and 258 (332) ms after at 2560x1440, 261 (286) and 270 (335)
+  ms at 3840x2160. Analysis p50 0.12 ms and p99 0.3 ms both ways. With 8 threads allocating flat
+  out, analysis p99 is about 0.6 ms with four arenas and 0.45 ms without a limit.
+- **What still grows:** 19 MB between return 1 and return 85, slowing. About 30-50 KB a return is
+  memory in use, by native code that runs only with the real window: Python's objects stay flat,
+  and the host without GTK or WebKit rises slowly, 20 to 22-23 MB in use from 100 to 1300 shell
+  connects.
+
+### Arena count and skipped analysis hops
+
+A skipped (dropped) hop is picture data: analysis fell behind and went straight to the newest
+10.7 ms of audio, or a finished frame was replaced before the web view took it. The sound does not
+pass through analysis: the sink has its own GStreamer branch and thread.
+
+Fewer arenas mean more threads wait for each other when one stalls inside an arena, for instance on
+a page that has to come back from swap. Runs of 3 minutes at 2560x1440, scale 1, player playing;
+each figure is one run's skipped hops:
+
+| Case | No limit | 2 arenas | 4 arenas (shipped) | 8 arenas |
+| --- | --- | --- | --- | --- |
+| Ordinary use | 0 in 13 runs | 0 in 9 runs, 30 in one | 0, 0, 0 | - |
+| Library scan (2,000 files, rescanned while playing) | 0, 0, 0 | 0, 0, 0 | 0, 0, 1 | - |
+| Opening that folder every 20 s | 0, 0, 0 | 0, 0, 0 | 1, 0, 0 | - |
+| Host's own memory paged out every second | 2, 3, 9 | 17, 14, 14 | 4, 4, 3 | 7, 4, 6 |
+
+- **Two arenas skip more hops when memory is short.** The run with 30 (rising steadily, longest
+  wait between audio blocks 54 ms against 12-20 ms in the others) was on a machine swapping about
+  40,000 pages a second, 2 to 2.5 times the rate of the runs beside it. Forced paging reproduces
+  the difference. Four arenas are level with no limit there, within what 3 runs can tell; they
+  were not run beside real swapping that heavy.
+- **Forced paging** is `madvise(MADV_PAGEOUT)` on every anonymous mapping of the host, harsher than
+  ordinary swapping.
+- **Sound:** skipped hops are lost to the picture only. Buffers reaching the sink after their play
+  time: none, except 1-2 in about 4,700 per run under forced paging, at every arena count. Not
+  counted in the 30-drop run's session or in the 6 ordinary runs after it. Every run used
+  `fakesink`, so a real device is not measured.
+- **Opening a folder** restarts playback. For the first folder of a session, command to audio was
+  about 61-77 ms in 6 runs without a limit and 60-151 ms in 12 with 2 or 4 arenas (estimated from
+  the playback position). 3 of 6 runs were long with each limit and none without; the long ones
+  also had 55-72 major page faults. Whether the limit causes this is not known.
 
 ## Beat tracking: Ballroom harness and a new tracker (2026-10-22)
 

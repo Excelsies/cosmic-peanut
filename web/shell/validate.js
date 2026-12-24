@@ -21,15 +21,15 @@
  *   playing: boolean; index: number | null; count: number; hostTime: number; serial: number }} NowPlaying
  * @typedef {{ title: string; artist: string; album: string; duration: number | null; playable: boolean }} QueueEntry
  * @typedef {{ entries: QueueEntry[] }} Queue
- * @typedef {{ quality?: QualityMode; reduceFlashing?: boolean; autoCycleSeconds?: number;
+ * @typedef {{ quality?: QualityMode; reduceFlashing?: boolean; autoCycleSeconds?: number; unloadHiddenSeconds?: number;
  *   hudVisible?: boolean; photosensitivityNoticeSeen?: boolean; transparent?: boolean;
  *   backgroundOpacity?: number; visualOpacity?: number }} Settings
  * @typedef {{ hostCpu: number; rssMb: number; analysisMsP50: number; captureToSendMsP95: number;
  *   droppedFrames: number; latencyMsP95?: number }} Stats
  *
  * @typedef {{ type: "hello"; version: number; pluginOrigin: string; visualizers: VizInfo[]; repos: RepoInfo[];
- *     settings: Settings; sources: SourceInfo[]; activeSource: string | null; active: string | null; dev: boolean;
- *     refreshHz: number; transport: boolean; nowPlaying: NowPlaying | null; queue: Queue | null }
+ *     settings: Settings; sources: SourceInfo[]; activeSource: string | null; active: string | null; dev: boolean; hostUnloads: boolean; keepLoaded: boolean;
+ *     refreshHz: number; scale: number; transport: boolean; nowPlaying: NowPlaying | null; queue: Queue | null }
  *   | { type: "visualizers"; visualizers: VizInfo[]; repos: RepoInfo[] }
  *   | { type: "reload"; key: string }
  *   | { type: "manifestError"; repo: string; errors: { path: string; message: string }[] }
@@ -43,7 +43,7 @@
  *   | { type: "installResult"; id: string; ok: boolean; error?: string }
  *   | { type: "updates"; repos: { repo: string; commit: string; message: string }[] }
  *   | { type: "disabled"; key: string; reason: string }
- *   | { type: "display"; refreshHz: number }
+ *   | { type: "display"; refreshHz: number; scale: number }
  *   | { type: "windowVisibility"; visible: boolean }} HostMessage
  *
  * @typedef {{ fps: number; frameMsP50: number; frameMsP99: number; pluginMsP50: number;
@@ -226,6 +226,10 @@ function parseQueue(v) {
 /** Same floor as VISUAL_OPACITY_MIN in src/tidalviz/settings.py. */
 export const VISUAL_OPACITY_MIN = 0.1;
 
+/** Same ceiling as UNLOAD_HIDDEN_MAX_S in src/tidalviz/settings.py (a longer delay would also
+ * overflow setTimeout and fire at once). */
+export const UNLOAD_HIDDEN_MAX_S = 86_400;
+
 /** @param {unknown} v @returns {Settings} */
 export function parseSettings(v) {
   /** @type {Settings} */
@@ -234,6 +238,9 @@ export function parseSettings(v) {
   if (isStr(v.quality) && QUALITIES.includes(v.quality)) out.quality = /** @type {QualityMode} */ (v.quality);
   if (isBool(v.reduceFlashing)) out.reduceFlashing = v.reduceFlashing;
   if (isNum(v.autoCycleSeconds) && v.autoCycleSeconds >= 0) out.autoCycleSeconds = v.autoCycleSeconds;
+  if (isNum(v.unloadHiddenSeconds) && v.unloadHiddenSeconds >= 0 && v.unloadHiddenSeconds <= UNLOAD_HIDDEN_MAX_S) {
+    out.unloadHiddenSeconds = v.unloadHiddenSeconds;
+  }
   if (isBool(v.hudVisible)) out.hudVisible = v.hudVisible;
   if (isBool(v.photosensitivityNoticeSeen)) out.photosensitivityNoticeSeen = v.photosensitivityNoticeSeen;
   if (isBool(v.transparent)) out.transparent = v.transparent;
@@ -241,6 +248,9 @@ export function parseSettings(v) {
   if (isNum(v.visualOpacity) && v.visualOpacity >= VISUAL_OPACITY_MIN && v.visualOpacity <= 1) out.visualOpacity = v.visualOpacity;
   return out;
 }
+
+/** A monitor's scale, 0 = unknown. @param {unknown} v */
+const parseScale = (v) => (isNum(v) && v > 0 ? v : 0);
 
 /** @param {string} text @returns {HostMessage | null} */
 export function parseHostMessage(text) {
@@ -269,7 +279,10 @@ export function parseHostMessage(text) {
         activeSource: isStr(m.activeSource) ? m.activeSource : null,
         active: isStr(m.active) ? m.active : null,
         dev: m.dev === true,
+        hostUnloads: m.hostUnloads === true,
+        keepLoaded: m.keepLoaded === true,
         refreshHz: isNum(m.refreshHz) && m.refreshHz >= 0 ? m.refreshHz : 0,
+        scale: parseScale(m.scale),
         transport: m.transport === true,
         nowPlaying: parseNowPlaying(m.nowPlaying),
         queue: parseQueue(m.queue),
@@ -348,7 +361,7 @@ export function parseHostMessage(text) {
     case "disabled":
       return isStr(m.key) && isStr(m.reason) ? { type: "disabled", key: m.key, reason: m.reason } : null;
     case "display":
-      return isNum(m.refreshHz) && m.refreshHz >= 0 ? { type: "display", refreshHz: m.refreshHz } : null;
+      return isNum(m.refreshHz) && m.refreshHz >= 0 ? { type: "display", refreshHz: m.refreshHz, scale: parseScale(m.scale) } : null;
     case "windowVisibility":
       return isBool(m.visible) ? { type: "windowVisibility", visible: m.visible } : null;
     default:

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseHostMessage, parsePluginMessage } from "./validate.js";
+import { parseHostMessage, parsePluginMessage, parseSettings } from "./validate.js";
 
 const viz = {
   key: "builtin/bars",
@@ -67,6 +67,18 @@ describe("parseHostMessage", () => {
     expect(msg.refreshHz).toBe(29.97);
   });
 
+  it("scale is 0 (unknown) when missing or invalid, in hello and display", () => {
+    for (const scale of [undefined, -1.5, "1.5", null, Infinity]) {
+      const hello = parseHostMessage(JSON.stringify({ type: "hello", pluginOrigin: "http://127.0.0.1:2",
+        visualizers: [], repos: [], settings: {}, sources: [], activeSource: null, active: null, dev: false, scale }));
+      expect(hello?.type === "hello" && hello.scale, `${scale}`).toBe(0);
+      expect(parseHostMessage(JSON.stringify({ type: "display", refreshHz: 60, scale }))).toEqual({ type: "display", refreshHz: 60, scale: 0 });
+    }
+    const known = parseHostMessage(JSON.stringify({ type: "hello", pluginOrigin: "http://127.0.0.1:2",
+      visualizers: [], repos: [], settings: {}, sources: [], activeSource: null, active: null, dev: false, scale: 1.5 }));
+    expect(known?.type === "hello" && known.scale).toBe(1.5);
+  });
+
   it("hello refreshHz is 0 (unknown) when missing or invalid", () => {
     for (const refreshHz of [undefined, -1, "60", null]) {
       const msg = parseHostMessage(JSON.stringify({ type: "hello", version: 1, pluginOrigin: "http://127.0.0.1:2",
@@ -117,7 +129,7 @@ describe("parseHostMessage", () => {
       { type: "installResult", id: "i1", ok: false, error: "nope" },
       { type: "updates", repos: [{ repo: "r", commit: "c", message: "m" }] },
       { type: "disabled", key: "k", reason: "hung" },
-      { type: "display", refreshHz: 30 },
+      { type: "display", refreshHz: 30, scale: 1.5 },
       { type: "windowVisibility", visible: false },
     ];
     for (const m of ok) expect(parseHostMessage(JSON.stringify(m))).toEqual(m);
@@ -175,5 +187,37 @@ describe("parsePluginMessage", () => {
       message: "m",
       fatal: false,
     });
+  });
+});
+
+describe("parseSettings: unloadHiddenSeconds", () => {
+  it("takes 0 (off) up to a day and drops anything else", () => {
+    for (const v of [0, 1, 300, 86_400]) expect(parseSettings({ unloadHiddenSeconds: v })).toEqual({ unloadHiddenSeconds: v });
+    // A longer delay would overflow setTimeout and unload at once.
+    for (const v of [-1, 86_401, 1e12, Infinity, NaN, "300", null]) expect(parseSettings({ unloadHiddenSeconds: v })).toEqual({});
+  });
+});
+
+describe("parseHostMessage: hello.hostUnloads", () => {
+  it("is true only when the host says so", () => {
+    const base = { type: "hello", version: 1, pluginOrigin: "http://127.0.0.1:2", visualizers: [], repos: [], settings: {}, sources: [] };
+    const read = (/** @type {object} */ extra) => {
+      const m = parseHostMessage(JSON.stringify({ ...base, ...extra }));
+      return m?.type === "hello" && m.hostUnloads;
+    };
+    expect(read({ hostUnloads: true })).toBe(true);
+    for (const extra of [{}, { hostUnloads: false }, { hostUnloads: "true" }, { hostUnloads: 1 }]) expect(read(extra)).toBe(false);
+  });
+});
+
+describe("parseHostMessage: hello.keepLoaded", () => {
+  it("is true only when the host says so", () => {
+    const base = { type: "hello", version: 1, pluginOrigin: "http://127.0.0.1:2", visualizers: [], repos: [], settings: {}, sources: [] };
+    const read = (/** @type {object} */ extra) => {
+      const m = parseHostMessage(JSON.stringify({ ...base, ...extra }));
+      return m?.type === "hello" && m.keepLoaded;
+    };
+    expect(read({ keepLoaded: true })).toBe(true);
+    for (const extra of [{}, { keepLoaded: false }, { keepLoaded: "true" }, { keepLoaded: 1 }]) expect(read(extra)).toBe(false);
   });
 });

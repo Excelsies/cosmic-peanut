@@ -1,21 +1,48 @@
-"""Giving freed heap memory back to the operating system.
+"""Keeping freed heap memory from staying resident. Linux/glibc only.
 
-glibc keeps what a thread freed in that thread's arena, so a burst of native allocation on a few
-worker threads (the library scan's GStreamer discoverers) leaves tens of megabytes resident long
-after it ended. `malloc_trim(0)` returns the free pages of every arena. Linux/glibc only; anywhere
-else it does nothing. Only one trim runs at a time: it takes each arena's lock in turn, so
-concurrent callers (several scan workers going idle together) return at once instead of stacking up.
+glibc gives threads their own malloc arenas (up to 8 per core), and keeps what a thread freed in
+its arena. The host has many short-lived requests served by many threads, so each page load left
+more free memory resident (NOTES.md, "Free memory when hidden"). `limit_arenas` has them share
+four: fewer keep less, but with two, threads held each other up while pages came back from swap, and
+analysis skipped hops. `release_free_memory` (`malloc_trim(0)`) returns the free pages of every
+arena, after a burst such as the library scan or the end of the web process. Only one trim runs at a
+time: it takes each arena's lock in turn, so concurrent callers return at once instead of stacking
+up.
 """
 
 import ctypes
 import functools
 import logging
+import os
 import sys
 import threading
 import time
+from collections.abc import Mapping
 
 log = logging.getLogger(__name__)
 _TRIM_LOCK = threading.Lock()
+M_ARENA_MAX = -8  # <malloc.h>
+ARENA_MAX = 4
+
+
+def limit_arenas(environ: Mapping[str, str] = os.environ) -> bool:
+    """Have all threads share `ARENA_MAX` arenas; True when applied. Call before threads start:
+    arenas that exist are kept. The user's own glibc setting wins."""
+    if not sys.platform.startswith("linux"):
+        return False
+    if "MALLOC_ARENA_MAX" in environ or "glibc.malloc.arena_max" in environ.get(
+        "GLIBC_TUNABLES", ""
+    ):
+        return False
+    try:
+        mallopt = ctypes.CDLL("libc.so.6").mallopt
+    except (OSError, AttributeError) as e:  # not glibc
+        log.warning("cannot limit malloc arenas (%s): memory use will be higher", e)
+        return False
+    if mallopt(M_ARENA_MAX, ARENA_MAX) != 1:  # int mallopt(int, int): 1 is success
+        log.warning("glibc refused to limit malloc arenas: memory use will be higher")
+        return False
+    return True
 
 
 @functools.cache

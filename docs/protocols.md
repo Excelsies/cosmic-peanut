@@ -113,6 +113,12 @@ def encode(frame: AudioFrame) -> bytes              # binary v1
 def decode(data: bytes) -> AudioFrame               # for tests / tooling
 class FrameHub:                                      # lives on the asyncio loop
     def publish(self, data: bytes) -> bool           # keeps only the newest; never queues
+
+# tidalviz/unload.py — what `Host(web_process=...)` needs to end a hidden window's web process
+# (Linux: GtkWindow; None elsewhere). Both calls only queue the work, in the order made.
+class WebProcess(Protocol):
+    def end_web_process(self) -> None: ...
+    def reload_page(self) -> None: ...               # starts a new process
 ```
 
 `PlayerSource` (`tidalviz/player/`; GStreamer is imported only by `player/engine.py`, so the app
@@ -215,7 +221,7 @@ Host → shell:
 
 | type | Fields |
 | --- | --- |
-| `hello` | `version: 1`, `pluginOrigin`, `visualizers: VizInfo[]`, `repos: RepoInfo[]`, `settings`, `sources: SourceInfo[]`, `activeSource`, `active: key \| null`, `dev: bool`, `refreshHz` (the window's monitor; 0 = unknown, e.g. macOS), `transport: bool` (the active source implements the transport capability), `nowPlaying: NowPlaying \| null`, `queue: Queue \| null` (`Queue = { entries: QueueEntry[] }`, `QueueEntry = { title, artist, album, duration: number \| null, playable: bool }`, as in the `queue` message; the state a reloaded shell needs: the fields of the `nowPlaying` / `queue` messages below, without `type`; `null` when the source has no transport / no queue) |
+| `hello` | `version: 1`, `pluginOrigin`, `visualizers: VizInfo[]`, `repos: RepoInfo[]`, `settings`, `sources: SourceInfo[]`, `activeSource`, `active: key \| null`, `dev: bool`, `keepLoaded: bool` (nothing is unloaded in this run: `--dev` or a benchmark), `hostUnloads: bool` (see "Free memory when hidden" below), `refreshHz` (the window's monitor; 0 = unknown, e.g. macOS), `scale` (that monitor's true scale, e.g. 1.5 where GTK 3 reports a `devicePixelRatio` of 2; read from Hyprland's `j/monitors` just before `hello`, snapped to 120ths; 0 = unknown: macOS, other desktops, Hyprland unreadable or `TIDALVIZ_HYPRLAND_VISIBILITY=0`), `transport: bool` (the active source implements the transport capability), `nowPlaying: NowPlaying \| null`, `queue: Queue \| null` (`Queue = { entries: QueueEntry[] }`, `QueueEntry = { title, artist, album, duration: number \| null, playable: bool }`, as in the `queue` message; the state a reloaded shell needs: the fields of the `nowPlaying` / `queue` messages below, without `type`; `null` when the source has no transport / no queue) |
 | `visualizers` | `visualizers: VizInfo[]`, `repos: RepoInfo[]` (registry changed) |
 | `reload` | `key` — dev folder changed; hot-reload if active |
 | `manifestError` | `repo`, `errors: {path, message}[]` |
@@ -229,8 +235,33 @@ Host → shell:
 | `installResult` | `id`, `ok`, `error?` |
 | `updates` | `repos: {repo, commit, message}[]` |
 | `disabled` | `key`, `reason` — hung/crashed plugin was disabled |
-| `display` | `refreshHz` — the window's monitor refresh rate changed. Polled 1/s while a shell is connected, and read again at once when the window is shown or (Hyprland) may have moved. Not read while the window is hidden: the last rate stands |
-| `windowVisibility` | `visible: bool` — whether the window is on screen as far as the host can tell; sent after every `hello` and on every change. Only Hyprland (Linux) is watched (`tidalviz.hyprland`: socket2 events, then `j/clients` + `j/monitors`): hidden means no window of the host process is mapped on a monitor's active or open special workspace, and none is pinned, with no screencast seen running (only casts whose start the watcher saw while connected; Hyprland re-sends a session's start after every 500 ms pause in its frames). Everywhere else, and whenever Hyprland can't be read, it stays `true` (fail open; `TIDALVIZ_HYPRLAND_VISIBILITY=0` turns the watcher off). While `false` the host sends no frames. The shell treats the window as visible only when this and `document.visibilityState` both say so; either one hiding it pauses plugins (§5 `visibility`), the ready timeout and auto-cycle, and sends `visibility` |
+| `display` | `refreshHz`, `scale` (as in `hello`) — the window's monitor refresh rate or true scale changed. Polled 1/s while a shell is connected, and read again at once when the window is shown or (Hyprland) may have moved. Hyprland is also asked for the scale on every one of these polls, since a move or a `hyprctl keyword monitor` may post no event (and after its events, moves and `configreloaded`); a poll or `hello` waits at most 0.25 s for it. Not read while the window is hidden: the last values stand |
+| `windowVisibility` | `visible: bool` — whether the window is on screen as far as the host can tell; sent after every `hello` and on every change. Only Hyprland (Linux) is watched (`tidalviz.hyprland`: socket2 events, then `j/clients` + `j/monitors`): hidden means no window of the host process is mapped on a monitor's active or open special workspace, and none is pinned, with no screencast seen running (only casts whose start the watcher saw while connected; Hyprland re-sends a session's start after every 500 ms pause in its frames). Everywhere else, and whenever Hyprland can't be read, it stays `true` (fail open; `TIDALVIZ_HYPRLAND_VISIBILITY=0` turns the watcher off). While `false` the host sends no frames. The shell treats the window as visible only when this and `document.visibilityState` both say so; either one hiding it pauses plugins (§5 `visibility`), the ready timeout and auto-cycle, and sends `visibility`. What happens after `unloadHiddenSeconds` of this: see below the table |
+
+**Free memory when hidden** (`unloadHiddenSeconds`, counted from when the window hid; a changed
+value applies at once; 0 = off). Nothing is unloaded in `--dev` or benchmark runs
+(`hello.keepLoaded`), nor while an install prompt is open. On macOS, hidden means what
+`windowVisibility` and the page report; on Linux, that the Hyprland watcher says so or GTK says the
+window is minimized (the page's `visibility` is not used). GTK 3 is not told about minimizing on
+Wayland, so **on a Wayland desktop other than Hyprland the setting has no effect**.
+`hello.hostUnloads` says who does it:
+
+- `true` (Linux): the host. It ends the web process (`webkit_web_view_terminate_web_process`),
+  after dropping the control clients itself (no watchdog, no disabled plugin, no error), and
+  reloads the page when the window is shown; the new shell starts from `hello` as at launch.
+  Hidden means the Hyprland watcher says so (asked once more right before; anything but a clear
+  "hidden" keeps the process; that last look is tried again after waits of 5, 15 and 45 s, one
+  after the other, then left until the next hide) or GTK says the window is minimized. Also not while an install or update
+  is being fetched. No shell is connected meanwhile: analysis pauses, and playback, settings and
+  source changes go on. Only the player's `status` notices (and the one about a missing saved
+  source) wait for the next shell; other messages are dropped. The shell runs no timer of its
+  own. 2 s after the end, if the window is still hidden, the host hands its own free heap
+  memory back (`malloc_trim`). From the moment the window is closing, nothing is ended or
+  reloaded.
+- `false` (macOS, where ending the process needs a private call): the shell disposes every plugin
+  frame (§5 `dispose`), keeping the selection and params, and loads the selection again, as a
+  first load, when the window is shown. No message announces it. With the install prompt open it
+  waits for the answer, then unloads at once if the time is already up.
 
 `VizInfo = { key, repo, id, name, description, author, renderer, thumbnailUrl|null, params:
 ParamSpec[], values: ParamValues, disabled: bool, dev: bool, entryUrl, pageUrl }`
@@ -246,7 +277,7 @@ Shell → host:
 | `select` | `key` — active visualizer changed (persisted) |
 | `params` | `key`, `values` (full set, persisted) |
 | `setSource` | `id` |
-| `settings` | partial settings object (persisted): `quality`, `reduceFlashing`, `autoCycleSeconds` (0 = off), `hudVisible`, `photosensitivityNoticeSeen`, `transparent`, `backgroundOpacity` (0–1, default 0), `visualOpacity` (0.1–1, default 1), … — the opacities apply only while `transparent` is on; out-of-range values are ignored. `hello.settings` returns the same keys |
+| `settings` | partial settings object (persisted): `quality`, `reduceFlashing`, `autoCycleSeconds` (0 = off), `unloadHiddenSeconds` (whole seconds, 0–86400, default 300, 0 = off; see above), `hudVisible`, `photosensitivityNoticeSeen`, `transparent`, `backgroundOpacity` (0–1, default 0), `visualOpacity` (0.1–1, default 1), … — the opacities apply only while `transparent` is on; out-of-range values are ignored. `hello.settings` returns the same keys |
 | `pluginError` | `key`, `message`, `file?`, `line?`, `fatal: bool` |
 | `perf` | `key`, `fps`, `frameMsP50`, `frameMsP99`, `pluginMsP50`, `shellMs`, `renderScale`, `dropped`, `throttled`, `clickable` (1/s). `throttled`: the active iframe looks held by WebKit's cross-origin throttle, ~20 fps on macOS and ~30 on Linux (15–35 fps and < 0.8 × min(60, `fpsCap`)). `clickable`: it is `throttled` and a click at the window's centre would reach it (no panel or dialog over it); only then does the host send a native click into the web view, at most every 2 s |
 | `unthrottle` | `key` — a new plugin iframe became ready and active and WebKit will hold it: the host clicks now instead of waiting for its first `perf`. The shell sends it at most once per iframe, only while visible, with a target rate at which 30 fps counts as throttled (`fpsCap` 0 or above 37.5: not Battery, not a 30 Hz monitor) and when the click would reach that iframe; the iframe takes the pointer until the click lands (focus moves into it), at most 500 ms. The host clicks at most every 0.1 s for these, apart from `perf`'s 2 s limit |
@@ -280,7 +311,7 @@ Shell → SDK (port):
 
 | Message | Notes |
 | --- | --- |
-| `{type:"tidalviz:init", params, quality, renderScaleMax, maxDpr, fpsCap, reduceFlashing, visible}` | Via `window.postMessage` with the port. `maxDpr`: auto/high = 0 (native), balanced 1.5, battery 1 (the SDK applies min(live `devicePixelRatio`, `maxDpr`) and re-sizes when the DPR changes); `fpsCap`: 0 = uncapped, battery = 30, and at most `refreshHz` when the monitor runs under 55 Hz (WebKitGTK paces rAF from a 60 Hz timer); `renderScaleMax`: 1 |
+| `{type:"tidalviz:init", params, quality, renderScaleMax, maxDpr, fpsCap, reduceFlashing, visible}` | Via `window.postMessage` with the port. `maxDpr`: 0 = native. auto = the monitor's `scale` (0 when unknown); high = 0; balanced 1.5 and battery 1, or the `scale` if lower (the SDK applies min(live `devicePixelRatio`, `maxDpr`) and re-sizes when the DPR changes); `fpsCap`: 0 = uncapped, battery = 30, and at most `refreshHz` when the monitor runs under 55 Hz (WebKitGTK paces rAF from a 60 Hz timer); `renderScaleMax`: 1 |
 | `ArrayBuffer` | A binary v1 frame, **transferred** (the shell keeps no reference). During a crossfade every other iframe that still draws gets a copy |
 | `{type:"params", changed}` | |
 | `{type:"settings", quality?, maxDpr?, fpsCap?, reduceFlashing?}` | |

@@ -7,7 +7,7 @@ others is the compositor's job on Wayland (README → Linux).
 
 import logging
 import os
-from collections.abc import MutableMapping
+from collections.abc import Callable, MutableMapping
 from pathlib import Path
 from typing import Any
 
@@ -74,10 +74,14 @@ class GtkWindow(PyWebviewWindow):
     """`WindowControl` for a pywebview GTK window."""
 
     _refresh_hz = 0.0
+    on_minimized: Callable[[bool], object] | None = None  # set before `attach`
+    on_closing: Callable[[], object] | None = None  # set before `attach`
 
     def attach(self, win: Any, *, borderless: bool) -> None:
         super().attach(win, borderless=borderless)
         win.events.before_show += self._clear_backgrounds
+        win.events.before_show += self._watch_minimized
+        win.events.closing += self._closing
 
     def _clear_backgrounds(self) -> None:
         """The window, its scrolled window and the web view each paint a background."""
@@ -88,6 +92,32 @@ class GtkWindow(PyWebviewWindow):
                 force_transparent_background(widget)
 
         _on_main(go)
+
+    def _watch_minimized(self) -> None:
+        """pywebview's minimized/restored events miss a change that comes with another."""
+
+        def changed(_window: Any, event: Any) -> bool:
+            from gi.repository import Gdk  # type: ignore[import-not-found]
+
+            iconified = Gdk.WindowState.ICONIFIED
+            if event.changed_mask & iconified and self.on_minimized is not None:
+                self.on_minimized(bool(event.new_window_state & iconified))
+            return False  # GTK goes on handling it
+
+        _on_main(lambda: self.win.native.connect("window-state-event", changed))
+
+    def _closing(self) -> None:
+        """Runs on the GTK thread before the window goes. Returns None: False would refuse the
+        close, which nothing here does (nor is `confirm_close` on)."""
+        if self.on_closing is not None:
+            self.on_closing()
+
+    def end_web_process(self) -> None:
+        _on_main(lambda: self._webview().terminate_web_process())
+
+    def reload_page(self) -> None:
+        """Starts a new web process after `end_web_process`."""
+        _on_main(lambda: self._webview().reload())
 
     def _webview(self) -> Any:
         from webview.platforms.gtk import BrowserView  # type: ignore[import-untyped]

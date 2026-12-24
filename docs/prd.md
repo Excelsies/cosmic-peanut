@@ -327,7 +327,7 @@ Performance is a release gate, not a polish item: every target below has an auto
 
 ### Adaptive quality
 
-The user picks a quality mode: Auto (default), High, Balanced or Battery. High renders at native DPR and matches the display's refresh rate where WebKit allows it; Balanced caps DPR at 1.5; Battery caps DPR at 1.0 and frame rate at 30 fps. In Auto, if frame time stays over budget for 2 s, the SDK lowers render scale in 10% steps, down to 50%, and raises it again after 10 s of headroom. Plugins can read the current scale but don't have to handle it.
+The user picks a quality mode: Auto (default), High, Balanced or Battery. High renders at native DPR and matches the display's refresh rate where WebKit allows it. On a fractionally scaled monitor whose true scale the host knows (Linux under Hyprland), the other modes draw at most at that scale, so no more pixels than the panel has, while High keeps the toolkit's rounded-up DPR (supersampled). Balanced caps DPR at 1.5; Battery caps DPR at 1.0 and frame rate at 30 fps. In Auto, if frame time stays over budget for 2 s, the SDK lowers render scale in 10% steps, down to 50%, and raises it again after 10 s of headroom. Plugins can read the current scale but don't have to handle it.
 
 ### Instrumentation
 
@@ -348,6 +348,7 @@ Tidalviz is a standalone desktop app with its own window that sits anywhere on t
 - **Full screen** stays available (F), and leaving it returns the window to its previous spot.
 - The window keeps rendering while another app has focus. It stops only when minimized, hidden or fully covered, as the Performance section describes.
 - A standard Dock icon and app menu, with Quit (⌘Q) and Close Window (⌘W) behaving as usual on macOS.
+- **Free memory when hidden:** a window that stays out of sight (minimized, hidden, on a workspace no monitor shows) for 5 minutes by default frees what it was drawing with and loads again when shown, so the animation starts over (Linux ends and reloads the whole web view, so an open panel closes). Selection, params and settings are kept, and audio and playback go on. The time can be changed, or the feature turned off.
 - **Source picker:** "All audio" plus a live list of apps currently producing sound, which updates as apps start and stop.
 - **Library:** a grid of installed visualizers with thumbnail, name, repo and a 2D/3D badge. From here users can add a URL, add a dev folder, update, roll back or remove.
 - **Parameters:** controls generated from the manifest's `params`. Values persist per visualizer, with a reset.

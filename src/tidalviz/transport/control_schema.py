@@ -50,6 +50,7 @@ _SCHEMAS: dict[str, dict[str, tuple[Check, bool]]] = {
         "quality": (_str, False),
         "reduceFlashing": (_bool, False),
         "autoCycleSeconds": (_num, False),
+        "unloadHiddenSeconds": (_num, False),
         "hudVisible": (_bool, False),
         "backgroundOpacity": (_num, False),
         "visualOpacity": (_num, False),

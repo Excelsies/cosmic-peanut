@@ -67,6 +67,7 @@ class ControlChannel:
         self._hang_after = hang_after
         self._max_bytes = max_message_bytes
         self._clients: list[TextSocket] = []
+        self._released: list[TextSocket] = []  # let go by `release`, not yet closed
         self._last_beat: float | None = None  # None: watchdog disarmed
         self._hidden = False  # the shell reported its window hidden: watchdog paused
         self._tasks: set[asyncio.Task[None]] = set()
@@ -124,6 +125,15 @@ class ControlChannel:
             self._last_beat = None
         self._notify_count()
 
+    def release(self) -> None:
+        """The host is about to end the shell's process: stop counting and watching its clients
+        now, and ignore whatever they still send. No heartbeat is missed, and the next shell
+        starts as visible."""
+        for client in list(self._clients):
+            self._released.append(client)
+            self.disconnect(client)
+        self._hidden = False
+
     async def serve(self, ws: web.WebSocketResponse) -> None:
         """Run one prepared WebSocket's receive loop until it closes."""
         self.connect(ws)
@@ -134,6 +144,8 @@ class ControlChannel:
                 # binary and other inbound messages are ignored
         finally:
             self.disconnect(ws)
+            if ws in self._released:
+                self._released.remove(ws)
 
     async def send_json(self, client: TextSocket, msg: dict[str, Any]) -> bool:
         """Send one message; False if the client is gone (never raises for a closed socket)."""
@@ -155,6 +167,8 @@ class ControlChannel:
 
     def handle_text(self, client: TextSocket, data: str) -> None:
         """Parse, validate and dispatch one inbound text message. Never raises."""
+        if client in self._released:
+            return
         if len(data) > self._max_bytes or len(data.encode("utf-8")) > self._max_bytes:
             log.warning("control: dropped oversized message (%d chars)", len(data))
             return

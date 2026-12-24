@@ -155,12 +155,23 @@ class _Event:
 class _Events:
     def __init__(self) -> None:
         self.before_show = _Event()
+        self.closing = _Event()
+
+
+class _Native:
+    """The Gtk.Window signal the minimize watch connects to."""
+
+    def __init__(self) -> None:
+        self.signals: dict[str, Any] = {}
+
+    def connect(self, name: str, handler: Any) -> None:
+        self.signals[name] = handler
 
 
 class _Win:
     def __init__(self) -> None:
         self.events = _Events()
-        self.native = "window"
+        self.native = _Native()
 
 
 class _WebView:
@@ -179,6 +190,53 @@ def test_clears_the_window_and_both_web_view_layers_before_the_window_shows(
     win = _Win()
     GtkWindow().attach(win, borderless=False)
     assert cleared == []  # the native widgets do not exist yet
-    (handler,) = win.events.before_show.handlers
-    handler()
-    assert cleared == ["window", "scrolled window", webview]
+    for handler in win.events.before_show.handlers:
+        handler()
+    assert cleared == [win.native, "scrolled window", webview]
+
+
+def _attached(monkeypatch: pytest.MonkeyPatch, webview: Any) -> tuple[GtkWindow, _Win]:
+    monkeypatch.setattr(window_gtk, "force_transparent_background", lambda widget: None)
+    monkeypatch.setattr(window_gtk, "_on_main", lambda fn: fn())
+    monkeypatch.setattr(GtkWindow, "_webview", lambda self: webview)
+    window, win = GtkWindow(), _Win()
+    window.attach(win, borderless=False)
+    for handler in win.events.before_show.handlers:
+        handler()
+    return window, win
+
+
+class _State:
+    def __init__(self, changed: Any, new: Any) -> None:
+        self.changed_mask, self.new_window_state = changed, new
+
+
+def test_minimize_and_restore_are_seen_even_with_another_change(monkeypatch: pytest.MonkeyPatch):
+    _gtk()
+    from gi.repository import Gdk  # type: ignore[import-not-found]
+
+    window, win = _attached(monkeypatch, _WebView())
+    seen: list[bool] = []
+    window.on_minimized = seen.append
+    changed = win.native.signals["window-state-event"]
+    icon, focus = Gdk.WindowState.ICONIFIED, Gdk.WindowState.FOCUSED
+    assert changed(win.native, _State(icon | focus, icon)) is False  # GTK goes on handling it
+    changed(win.native, _State(focus, focus))  # not about minimizing
+    changed(win.native, _State(icon | focus, focus))
+    assert seen == [True, False]
+
+
+def test_ending_and_reloading_the_page_drive_the_web_view(monkeypatch: pytest.MonkeyPatch):
+    calls: list[str] = []
+
+    class WebView(_WebView):
+        def terminate_web_process(self) -> None:
+            calls.append("terminate")
+
+        def reload(self) -> None:
+            calls.append("reload")
+
+    window, _ = _attached(monkeypatch, WebView())
+    window.end_web_process()
+    window.reload_page()
+    assert calls == ["terminate", "reload"]
