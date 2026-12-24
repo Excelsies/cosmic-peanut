@@ -13,7 +13,7 @@ import sys
 import threading
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import unquote, urlparse
 
 from tidalviz.memory import limit_arenas
@@ -24,7 +24,7 @@ from tidalviz.paths import default_root
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 if TYPE_CHECKING:
-    from tidalviz.host import Host
+    from tidalviz.host import Host, WindowControl
     from tidalviz.unload import WebProcess
     from tidalviz.window import PyWebviewWindow
 
@@ -96,6 +96,29 @@ def launch_source(args: argparse.Namespace) -> str | None:
     return args.source
 
 
+def create_host(window: object, loop: asyncio.AbstractEventLoop, **options: Any) -> "Host":
+    """The host for this platform's window, with the two joined: on Linux it watches Hyprland,
+    hears of minimizing and ends the web process of a hidden window."""
+    from tidalviz.host import Host
+
+    # macOS: ending the web process needs a private call, so the shell unloads its plugins instead.
+    linux = sys.platform == "linux"
+    host = Host(
+        window=cast("WindowControl", window),
+        watch_hyprland=linux,  # WebKitGTK never reports hidden there
+        web_process=cast("WebProcess", window) if linux else None,
+        **options,
+    )
+    if sys.platform == "linux":
+        from tidalviz.window_gtk import GtkWindow
+
+        assert isinstance(window, GtkWindow)
+        window.on_minimized = lambda minimized: loop.call_soon_threadsafe(
+            host.set_window_minimized, minimized
+        )
+    return host
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
@@ -114,8 +137,6 @@ def main(argv: list[str] | None = None) -> None:
 
     import webview  # type: ignore[import-untyped]
 
-    from tidalviz.host import Host
-
     if sys.platform == "darwin":
         from tidalviz.window import PyWebviewWindow as Window
     else:
@@ -127,25 +148,15 @@ def main(argv: list[str] | None = None) -> None:
     dev = args.dev is not None
     window = Window()
     loop = asyncio.new_event_loop()
-    # macOS: ending the web process needs a private call, so the shell unloads its plugins instead.
-    web_process = cast("WebProcess", window) if sys.platform == "linux" else None
-    host = Host(
+    host = create_host(
+        window,
+        loop,
         root=root,
         builtin_dirs=builtin_dirs(),
-        window=window,
         source_id=launch_source(args),
         dev=dev,
         bench_key=args.bench,
-        watch_hyprland=sys.platform == "linux",  # WebKitGTK never reports hidden there
-        web_process=web_process,
     )
-    if sys.platform == "linux":
-        from tidalviz.window_gtk import GtkWindow
-
-        assert isinstance(window, GtkWindow)
-        window.on_minimized = lambda minimized: loop.call_soon_threadsafe(
-            host.set_window_minimized, minimized
-        )
     if args.dev is not None:
         host.use_dev_folder(args.dev)
 

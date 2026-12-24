@@ -3,7 +3,7 @@ back to the system: nothing is on screen, so the pause is not seen."""
 
 import pytest
 
-from tests.unload_support import DELAY, LONG, SECOND, FakeProcess, settle
+from tests.unload_support import DELAY, LONG, SECOND, FakeProcess, settle, shell_of
 from tidalviz import memory
 from tidalviz.host import Host
 
@@ -56,3 +56,16 @@ async def test_quitting_after_the_end_releases_nothing(
     await host.stop()
     await settle(AFTER + LONG)
     assert "trim" not in process.calls
+
+
+@pytest.mark.asyncio
+async def test_off_right_after_the_end_keeps_the_release(
+    trims: None, host: Host, process: FakeProcess, http
+):
+    # Off cannot bring back an ended page: the window is still hidden, so the memory still goes.
+    host.set_window_visible(False)
+    await settle(ENDED)
+    shell = await shell_of(host, http, visible=False)
+    await shell.send({"type": "settings", "unloadHiddenSeconds": 0})
+    await settle(AFTER + LONG)
+    assert process.calls == ["end", "trim"]

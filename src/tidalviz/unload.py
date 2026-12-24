@@ -16,6 +16,8 @@ log = logging.getLogger(__name__)
 SECOND_S = 1.0  # one second of the setting (tests scale it down)
 # The web process goes away, and the host drops its side of it, in the moments after it is ended.
 RELEASE_AFTER_S = 2.0
+# Waits (seconds) before the last look is tried again after it could not confirm "hidden".
+RETRY_AFTER_S = (5, 15, 45)
 
 
 class WebProcess(Protocol):
@@ -47,9 +49,8 @@ class HiddenUnload:
         self._before_end = before_end
         self._hidden_since: float | None = None  # loop time
         self._timer: asyncio.TimerHandle | None = None
-        self._task: asyncio.Task[None] | None = None
+        self._task: asyncio.Task[None] | None = None  # the last looks; `refresh` cancels
         self._release: asyncio.TimerHandle | None = None  # the trim that follows an end
-        self._changes = 0  # a look that was overtaken by a `refresh` must not act
         self._ended = False
         self._closed = False
 
@@ -69,7 +70,9 @@ class HiddenUnload:
 
     def refresh(self) -> None:
         """Start over from the current state: one timer, counting from when the window hid."""
-        self._changes += 1
+        if self._task is not None:
+            self._task.cancel()
+            self._task = None
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
@@ -84,8 +87,6 @@ class HiddenUnload:
         self._closed = True
         self.refresh()
         self._cancel_release()
-        if self._task is not None:
-            self._task.cancel()
 
     def _cancel_release(self) -> None:
         if self._release is not None:
@@ -93,11 +94,16 @@ class HiddenUnload:
             self._release = None
 
     def _due(self) -> None:
-        self._task = asyncio.get_running_loop().create_task(self._end(self._changes))
+        self._task = asyncio.get_running_loop().create_task(self._end())
 
-    async def _end(self, changes: int) -> None:
-        if not await self._confirm_hidden() or changes != self._changes:
-            return
+    async def _end(self) -> None:
+        for wait in (*RETRY_AFTER_S, None):
+            if await self._confirm_hidden():
+                break
+            if wait is None:
+                log.info("could not confirm the window is hidden; keeping the web process")
+                return
+            await asyncio.sleep(wait * SECOND_S)
         self._ended = True
         log.info("window hidden for %d s: ending the web process", self._seconds())
         self._before_end()

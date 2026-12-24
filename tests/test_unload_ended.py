@@ -3,6 +3,7 @@ who unloads (see `tests/unload_support.py`)."""
 
 import logging
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -151,6 +152,20 @@ async def test_hello_says_whether_the_host_does_the_unloading(start: Start, http
     h = await start(**({} if ours else {"web_process": None}))
     hello = await (await connect(h, http)).next_json("hello")
     assert hello["hostUnloads"] is ours
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("options", "keep"),
+    [({}, False), ({"dev": True}, True), ({"bench_key": "builtin/bars"}, True)],
+    ids=["normal", "dev", "bench"],
+)
+async def test_hello_says_whether_unloading_is_allowed_at_all(
+    start: Start, http, options: dict[str, Any], keep: bool
+):
+    h = await start(web_process=None, **options)  # macOS: the shell unloads, so it must know
+    hello = await (await connect(h, http)).next_json("hello")
+    assert hello["keepLoaded"] is keep
 
 
 @pytest.mark.asyncio

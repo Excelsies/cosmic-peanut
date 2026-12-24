@@ -24,7 +24,7 @@ const hello = (o = {}) => /** @type {import("./validate.js").HostMessage} */ ({
   repos: [{ repo: "builtin", url: null, path: null, commit: null, previous: null, dev: false, builtin: true }],
   settings: { quality: "auto", reduceFlashing: true, photosensitivityNoticeSeen: true },
   sources: [{ id: "system", name: "All audio" }, { id: "app:7", name: "Music" }],
-  activeSource: "system", active: "builtin/bars", dev: true, ...o,
+  activeSource: "system", active: "builtin/bars", dev: true, keepLoaded: false, ...o,
 });
 
 function fakeHost() {
@@ -806,7 +806,7 @@ describe("app: visibility", () => {
 describe("app: unload while hidden", () => {
   const MIN = 60_000;
   /** @param {Record<string, unknown>} [settings] */
-  const greet = (settings = {}) => hello({ settings: { photosensitivityNoticeSeen: true, ...settings } });
+  const greet = (settings = {}) => hello({ dev: false, settings: { photosensitivityNoticeSeen: true, ...settings } });
   /** @param {ReturnType<typeof setup>["app"]} app @param {boolean} visible */
   const win = (app, visible) => app.handle({ type: "windowVisibility", visible });
   /** The page's own visibility. @param {boolean} visible */
@@ -883,6 +883,49 @@ describe("app: unload while hidden", () => {
     win(app, true);
     expect(host.dispose).not.toHaveBeenCalled();
     expect(host.show).not.toHaveBeenCalled();
+  });
+
+  it("keeps the plugins where the host says so (--dev and benchmark runs)", () => {
+    const { app, host } = setup();
+    app.handle(hello({ keepLoaded: true, settings: { photosensitivityNoticeSeen: true, unloadHiddenSeconds: 60 } }));
+    win(app, false);
+    vi.advanceTimersByTime(24 * 60 * MIN);
+    expect(host.dispose).not.toHaveBeenCalled();
+  });
+
+  /** @type {import("./validate.js").HostMessage} */
+  const prompt = { type: "installPrompt", id: "i1", url: "u", commit: "abc", visualizers: [] };
+  /** @type {[string, (root: HTMLElement) => void][]} */
+  const answers = [
+    ["Install", (root) => /** @type {HTMLButtonElement} */ (root.querySelector("#install .primary")).click()],
+    ["Cancel", (root) => /** @type {HTMLButtonElement} */ (root.querySelector("#install .cancel")).click()],
+    ["Escape", () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))],
+  ];
+
+  it.each(answers)("an open install prompt keeps the plugins until %s answers it", (_name, answer) => {
+    const { app, root, host } = setup();
+    app.handle(greet({ unloadHiddenSeconds: 60 }));
+    win(app, false);
+    vi.advanceTimersByTime(30_000);
+    app.handle(prompt); // the fetch finished while hidden, with the time running
+    vi.advanceTimersByTime(10 * MIN);
+    expect(host.dispose).not.toHaveBeenCalled();
+    answer(root);
+    vi.advanceTimersByTime(0); // already hidden longer than the setting
+    expect(host.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("a prompt answered before the time is up leaves the rest of the time to run", () => {
+    const { app, root, host } = setup();
+    app.handle(greet({ unloadHiddenSeconds: 60 }));
+    app.handle(prompt);
+    win(app, false);
+    vi.advanceTimersByTime(30_000);
+    answers[1][1](root);
+    vi.advanceTimersByTime(29_999);
+    expect(host.dispose).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(host.dispose).toHaveBeenCalledTimes(1);
   });
 
   it("Off never unloads", () => {

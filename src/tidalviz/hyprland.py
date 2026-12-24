@@ -205,8 +205,6 @@ class HyprlandWatcher:
         try:
             clients = await self._request("j/clients")
             monitors = await self._request("j/monitors")
-            if unreadable_reply(clients, monitors, self._pid):
-                return False
             return not window_visible(
                 clients, monitors, self._pid, screencast=self._screencasts > 0
             )
@@ -228,7 +226,6 @@ class HyprlandWatcher:
     async def _run(self) -> None:
         failures = 0
         while True:  # ends when stop() cancels the task
-            self._connected_at = None
             try:
                 await self._watch()
                 problem = "Hyprland event socket closed"
@@ -239,6 +236,7 @@ class HyprlandWatcher:
                 problem = "Hyprland watcher failed"
             # A socket that accepts and drops at once is still failing: keep backing off.
             stable = self._stable()
+            self._connected_at = None  # no events are heard until the next connect
             self._screencasts = 0
             self._set(True)
             if stable:
