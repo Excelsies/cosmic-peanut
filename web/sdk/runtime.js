@@ -337,7 +337,7 @@ export function createRuntime(deps) {
     }
     plugin = vis;
     if (dead) release(); // disposed while create was pending
-
+    else resize(); // a size or cap that changed while it was pending
   }
 
   /**

@@ -74,6 +74,7 @@ export function createApp(deps) {
   };
   let dev = false;
   let refreshHz = 0; // the window's monitor; 0 = unknown
+  let scale = 0; // its true scale; 0 = unknown
   let overlaysHidden = false;
   /** @type {PanelName | null} */ let openPanel = null;
   /** @type {Element | null} */ let returnFocus = null;
@@ -234,7 +235,7 @@ export function createApp(deps) {
   // ---- plugin host ---------------------------------------------------------------------------
   const pluginHost = (deps.createPluginHost ?? createPluginHost)({
     container: vizLayer,
-    settings: { quality: settings.quality, reduceFlashing: settings.reduceFlashing, ...qualityProfile(settings.quality, refreshHz) },
+    settings: { quality: settings.quality, reduceFlashing: settings.reduceFlashing, ...qualityProfile(settings.quality, refreshHz, scale) },
     visible,
     onEvent,
   });
@@ -435,7 +436,7 @@ export function createApp(deps) {
   function setQuality(q) {
     settings.quality = q;
     send({ type: "settings", quality: q });
-    pluginHost.setSettings({ quality: q, ...qualityProfile(q, refreshHz) });
+    pluginHost.setSettings({ quality: q, ...qualityProfile(q, refreshHz, scale) });
   }
 
   /** Not while hidden: a hidden visualizer never gets ready, so each step would fail. */
@@ -738,9 +739,10 @@ export function createApp(deps) {
         dev = msg.dev;
         if (dev) for (const line of logLines.splice(0)) log(line);
         refreshHz = msg.refreshHz;
+        scale = msg.scale;
         for (const v of visualizers) if (!values.has(v.key)) values.set(v.key, v.values);
         Object.assign(settings, msg.settings);
-        pluginHost.setSettings({ quality: settings.quality, reduceFlashing: settings.reduceFlashing, ...qualityProfile(settings.quality, refreshHz) });
+        pluginHost.setSettings({ quality: settings.quality, reduceFlashing: settings.reduceFlashing, ...qualityProfile(settings.quality, refreshHz, scale) });
         hud.setVisible(settings.hudVisible);
         applyTransparent();
         applyOpacity();
@@ -836,10 +838,15 @@ export function createApp(deps) {
         }
         break;
       case "display": {
-        const before = qualityProfile(settings.quality, refreshHz).fpsCap;
+        const before = qualityProfile(settings.quality, refreshHz, scale);
         refreshHz = msg.refreshHz;
-        const fpsCap = qualityProfile(settings.quality, refreshHz).fpsCap;
-        if (fpsCap !== before) pluginHost.setSettings({ fpsCap });
+        scale = msg.scale;
+        const { maxDpr, fpsCap } = qualityProfile(settings.quality, refreshHz, scale);
+        const changed = {
+          ...(maxDpr !== before.maxDpr && { maxDpr }),
+          ...(fpsCap !== before.fpsCap && { fpsCap }),
+        };
+        if (Object.keys(changed).length > 0) pluginHost.setSettings(changed);
         break;
       }
     }

@@ -89,12 +89,36 @@ describe("app: hello and selection", () => {
     const { app, host } = setup();
     app.handle(hello({ refreshHz: 30 }));
     expect(host.setSettings).toHaveBeenLastCalledWith(expect.objectContaining({ quality: "auto", fpsCap: 30 }));
-    app.handle({ type: "display", refreshHz: 59.95 });
+    app.handle({ type: "display", refreshHz: 59.95, scale: 0 });
     expect(host.setSettings).toHaveBeenLastCalledWith({ fpsCap: 0 });
-    app.handle({ type: "display", refreshHz: 30 });
+    app.handle({ type: "display", refreshHz: 30, scale: 0 });
     expect(host.setSettings).toHaveBeenLastCalledWith({ fpsCap: 30 });
     host.setSettings.mockClear();
-    app.handle({ type: "display", refreshHz: 30 });
+    app.handle({ type: "display", refreshHz: 30, scale: 0 });
+    expect(host.setSettings).not.toHaveBeenCalled();
+  });
+
+  it("caps the canvas at the monitor's true scale before the first plugin, and follows a move", () => {
+    const { app, host } = setup();
+    app.handle(hello({ scale: 1.5 }));
+    expect(host.setSettings).toHaveBeenLastCalledWith(expect.objectContaining({ quality: "auto", maxDpr: 1.5 }));
+    expect(host.setSettings.mock.invocationCallOrder[0]).toBeLessThan(host.show.mock.invocationCallOrder[0]);
+    host.setSettings.mockClear();
+    app.handle({ type: "display", refreshHz: 30, scale: 1.5 }); // the same monitor's rate arrives
+    expect(host.setSettings.mock.calls).toEqual([[{ fpsCap: 30 }]]);
+    app.handle({ type: "display", refreshHz: 280, scale: 1 });
+    expect(host.setSettings).toHaveBeenLastCalledWith({ maxDpr: 1, fpsCap: 0 });
+    host.setSettings.mockClear();
+    app.handle({ type: "display", refreshHz: 280, scale: 1 });
+    expect(host.setSettings).not.toHaveBeenCalled();
+  });
+
+  it("keeps High at full resolution on a scaled monitor", () => {
+    const { app, host } = setup();
+    app.handle(hello({ scale: 1.5, settings: { quality: "high", photosensitivityNoticeSeen: true } }));
+    expect(host.setSettings).toHaveBeenLastCalledWith(expect.objectContaining({ quality: "high", maxDpr: 0 }));
+    host.setSettings.mockClear();
+    app.handle({ type: "display", refreshHz: 0, scale: 1.25 });
     expect(host.setSettings).not.toHaveBeenCalled();
   });
 

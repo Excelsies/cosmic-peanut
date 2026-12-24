@@ -4,6 +4,9 @@ WebKitGTK never sets `document.visibilityState` to "hidden" on Hyprland (GTK3 ha
 state), so a window on a workspace no monitor shows keeps drawing every frame. The host asks
 this module instead and tells the shell (`windowVisibility`, docs/protocols.md §4). Every
 doubt reads as visible: a wrong "hidden" would freeze a visualizer the user is watching.
+
+The same replies give the window's monitor's true scale (`window_scale`), which GTK 3 cannot:
+the shell caps the canvas size at it (docs/protocols.md §4 `display`). Unknown reads as 0.
 """
 
 import asyncio
@@ -27,7 +30,7 @@ EVENTS = frozenset(
         "workspace", "workspacev2", "focusedmon", "focusedmonv2", "activespecial",
         "activespecialv2", "moveworkspace", "moveworkspacev2", "movewindow", "movewindowv2",
         "openwindow", "closewindow", "pin", "monitoradded", "monitoraddedv2", "monitorremoved",
-        "monitorremovedv2", "screencast",
+        "monitorremovedv2", "screencast", "configreloaded",  # the last: a monitor's scale may change
     }
 )  # fmt: skip
 DEBOUNCE_S = 0.075  # looks at least this far apart: a workspace switch emits 2-6 events at once
@@ -36,6 +39,7 @@ STABLE_S = 5.0  # an event connection up this long was healthy: backoff and warn
 TIMEOUT_S = 2.0  # one request (connect, send, read to EOF)
 MAX_REPLY = 4 * 1024 * 1024
 MAX_LINE = 1024 * 1024
+MAX_SCALE = 16  # anything above is not a monitor scale
 
 
 def window_visible(clients: Any, monitors: Any, pid: int, *, screencast: bool = False) -> bool:
@@ -53,6 +57,34 @@ def window_visible(clients: Any, monitors: Any, pid: int, *, screencast: bool = 
         return True
     ours = _ours(cast(list[Any], clients), pid)
     return not ours or any(_on_screen(c, shown) for c in ours)
+
+
+def window_scale(clients: Any, monitors: Any, pid: int, *, hidden_too: bool = False) -> float:
+    """The true scale (1.5, say, where GTK 3 reports 2) of the monitor showing a window of
+    ``pid``; 0 when unknown. The largest, with windows on several.
+
+    A hidden window has none: Hyprland parks it on whichever monitor has focus. ``hidden_too``
+    takes that one anyway, for a window that was never on screen.
+    """
+    if not isinstance(clients, list) or not isinstance(monitors, list):
+        return 0.0
+    ours = _ours(cast(list[Any], clients), pid)
+    if not hidden_too:
+        shown = _shown(cast(list[Any], monitors))
+        ours = [c for c in ours if _on_screen(c, shown)]
+    ids = [c.get("monitor") for c in ours]
+    return max(
+        (_scale(m.get("scale")) for m in _dicts(cast(list[Any], monitors)) if m.get("id") in ids),
+        default=0.0,
+    )
+
+
+def _scale(value: Any) -> float:
+    """A monitor's scale from the reply, or 0. Hyprland prints two decimals (1.33); Wayland's
+    fractional scales are 120ths, so the nearest one is the real scale (4/3)."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return 0.0
+    return round(value * 120) / 120 if 0 < value <= MAX_SCALE else 0.0
 
 
 def unreadable_reply(clients: list[Any], monitors: list[Any], pid: int) -> str | None:
@@ -142,6 +174,7 @@ class HyprlandWatcher:
         self._timeout = timeout
         self._stable_after = stable_after
         self._visible = True
+        self._scale = 0.0
         self._screencasts = 0
         self._connected_at: float | None = None  # loop time the event socket connected
         self._warned = False
@@ -150,6 +183,19 @@ class HyprlandWatcher:
     @property
     def visible(self) -> bool:
         return self._visible
+
+    @property
+    def scale(self) -> float:
+        """The true scale of the monitor our window was last seen on (0 = unknown)."""
+        return self._scale
+
+    async def read_scale(self) -> float:
+        """Ask Hyprland now; on failure the last known scale stays."""
+        try:
+            self._take_scale(await self._request("j/clients"), await self._request("j/monitors"))
+        except Exception as e:  # as in `_look`
+            log.debug("Hyprland scale request failed (%r)", e)
+        return self._scale
 
     def start(self) -> None:
         if self._task is None:
@@ -237,6 +283,7 @@ class HyprlandWatcher:
             self._report(f"Hyprland request failed ({e!r})")
             self._set(True)
             return
+        self._take_scale(clients, monitors)  # before `_set`: known when the window is shown
         if problem:  # not a healthy look: `_warned` stays, so this is said once
             self._report(problem)
             self._set(True)
@@ -249,6 +296,12 @@ class HyprlandWatcher:
                 self._on_look()
             except Exception:
                 log.exception("Hyprland look callback failed")
+
+    def _take_scale(self, clients: list[Any], monitors: list[Any]) -> None:
+        scale = window_scale(clients, monitors, self._pid)
+        if not scale and not self._scale:  # never on screen yet: where it is parked will do
+            scale = window_scale(clients, monitors, self._pid, hidden_too=True)
+        self._scale = scale or self._scale
 
     async def _request(self, command: str) -> list[Any]:
         """One request on `.socket.sock` (Hyprland answers, then closes). JSON list or raises."""
