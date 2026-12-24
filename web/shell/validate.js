@@ -28,7 +28,7 @@
  *   droppedFrames: number; latencyMsP95?: number }} Stats
  *
  * @typedef {{ type: "hello"; version: number; pluginOrigin: string; visualizers: VizInfo[]; repos: RepoInfo[];
- *     settings: Settings; sources: SourceInfo[]; activeSource: string | null; active: string | null; dev: boolean;
+ *     settings: Settings; sources: SourceInfo[]; activeSource: string | null; active: string | null; dev: boolean; hostUnloads: boolean;
  *     refreshHz: number; scale: number; transport: boolean; nowPlaying: NowPlaying | null; queue: Queue | null }
  *   | { type: "visualizers"; visualizers: VizInfo[]; repos: RepoInfo[] }
  *   | { type: "reload"; key: string }
@@ -279,6 +279,7 @@ export function parseHostMessage(text) {
         activeSource: isStr(m.activeSource) ? m.activeSource : null,
         active: isStr(m.active) ? m.active : null,
         dev: m.dev === true,
+        hostUnloads: m.hostUnloads === true,
         refreshHz: isNum(m.refreshHz) && m.refreshHz >= 0 ? m.refreshHz : 0,
         scale: parseScale(m.scale),
         transport: m.transport === true,

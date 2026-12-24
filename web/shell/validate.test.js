@@ -197,3 +197,15 @@ describe("parseSettings: unloadHiddenSeconds", () => {
     for (const v of [-1, 86_401, 1e12, Infinity, NaN, "300", null]) expect(parseSettings({ unloadHiddenSeconds: v })).toEqual({});
   });
 });
+
+describe("parseHostMessage: hello.hostUnloads", () => {
+  it("is true only when the host says so", () => {
+    const base = { type: "hello", version: 1, pluginOrigin: "http://127.0.0.1:2", visualizers: [], repos: [], settings: {}, sources: [] };
+    const read = (/** @type {object} */ extra) => {
+      const m = parseHostMessage(JSON.stringify({ ...base, ...extra }));
+      return m?.type === "hello" && m.hostUnloads;
+    };
+    expect(read({ hostUnloads: true })).toBe(true);
+    for (const extra of [{}, { hostUnloads: false }, { hostUnloads: "true" }, { hostUnloads: 1 }]) expect(read(extra)).toBe(false);
+  });
+});

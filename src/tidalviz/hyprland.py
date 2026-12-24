@@ -197,6 +197,23 @@ class HyprlandWatcher:
             log.debug("Hyprland scale request failed (%r)", e)
         return self._scale
 
+    async def confirm_hidden(self) -> bool:
+        """Ask again, for something that must not happen to a window in use: True only when
+        the events that would show it again are being heard and a fresh reply says hidden."""
+        if self._connected_at is None:
+            return False
+        try:
+            clients = await self._request("j/clients")
+            monitors = await self._request("j/monitors")
+            if unreadable_reply(clients, monitors, self._pid):
+                return False
+            return not window_visible(
+                clients, monitors, self._pid, screencast=self._screencasts > 0
+            )
+        except Exception as e:  # as in `_look`
+            log.debug("Hyprland request failed (%r); treating the window as visible", e)
+            return False
+
     def start(self) -> None:
         if self._task is None:
             self._task = asyncio.get_running_loop().create_task(self._run())

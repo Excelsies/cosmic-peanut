@@ -13,7 +13,7 @@ import sys
 import threading
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from urllib.parse import unquote, urlparse
 
 from tidalviz.paths import default_root
@@ -24,6 +24,7 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 if TYPE_CHECKING:
     from tidalviz.host import Host
+    from tidalviz.unload import WebProcess
     from tidalviz.window import PyWebviewWindow
 
 log = logging.getLogger("tidalviz")
@@ -123,6 +124,9 @@ def main(argv: list[str] | None = None) -> None:
 
     dev = args.dev is not None
     window = Window()
+    loop = asyncio.new_event_loop()
+    # macOS: ending the web process needs a private call, so the shell unloads its plugins instead.
+    web_process = cast("WebProcess", window) if sys.platform == "linux" else None
     host = Host(
         root=root,
         builtin_dirs=builtin_dirs(),
@@ -131,11 +135,18 @@ def main(argv: list[str] | None = None) -> None:
         dev=dev,
         bench_key=args.bench,
         watch_hyprland=sys.platform == "linux",  # WebKitGTK never reports hidden there
+        web_process=web_process,
     )
+    if sys.platform == "linux":
+        from tidalviz.window_gtk import GtkWindow
+
+        assert isinstance(window, GtkWindow)
+        window.on_minimized = lambda minimized: loop.call_soon_threadsafe(
+            host.set_window_minimized, minimized
+        )
     if args.dev is not None:
         host.use_dev_folder(args.dev)
 
-    loop = asyncio.new_event_loop()
     threading.Thread(target=loop.run_forever, name="tidalviz-asyncio", daemon=True).start()
     asyncio.run_coroutine_threadsafe(host.start(), loop).result(timeout=10)
     log.info("shell %s  plugins %s", host.servers.shell_origin, host.servers.plugin_origin)

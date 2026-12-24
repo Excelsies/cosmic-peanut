@@ -872,6 +872,19 @@ describe("app: unload while hidden", () => {
     expect(host.dispose).toHaveBeenCalledTimes(1);
   });
 
+  it("leaves it to a host that ends the web process itself: nothing is timed or dropped here", () => {
+    const { app, host } = setup();
+    app.handle(hello({ hostUnloads: true, settings: { photosensitivityNoticeSeen: true, unloadHiddenSeconds: 60 } }));
+    host.show.mockClear();
+    win(app, false);
+    page(false);
+    vi.advanceTimersByTime(24 * 60 * MIN);
+    page(true);
+    win(app, true);
+    expect(host.dispose).not.toHaveBeenCalled();
+    expect(host.show).not.toHaveBeenCalled();
+  });
+
   it("Off never unloads", () => {
     const { app, host } = setup();
     app.handle(greet({ unloadHiddenSeconds: 0 }));

@@ -208,7 +208,8 @@ Your plugin runs in `<iframe sandbox="allow-scripts">` on an opaque origin with 
   re-enables it.
 - On WebGL context loss the SDK disposes your instance and calls `create` again.
 - A window that stays hidden for a long time (the user's "Free memory when hidden" setting) has its
-  visualizer disposed; showing the window loads it afresh. Params are kept, other state is not.
+  visualizer unloaded; showing the window loads it afresh. Params are kept, other state is not. On
+  Linux the whole web process is ended, so `dispose` is not called.
 
 ## Performance
 

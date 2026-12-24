@@ -41,6 +41,7 @@ from tidalviz.plugins.registry import PendingInstall
 from tidalviz.server.runner import DEFAULT_WEB_DIR, HostServers
 from tidalviz.settings import Settings
 from tidalviz.transport.control import HANG_AFTER_S, TextSocket
+from tidalviz.unload import HiddenUnload, WebProcess
 
 if TYPE_CHECKING:
     from tidalviz.hyprland import HyprlandWatcher
@@ -149,6 +150,7 @@ class Host:
         open_url: Callable[[str], None] = open_url,
         bench_key: str | None = None,
         watch_hyprland: bool = False,
+        web_process: WebProcess | None = None,
     ) -> None:
         root.mkdir(parents=True, exist_ok=True)
         self.settings = Settings(root / "settings.json")
@@ -207,6 +209,19 @@ class Host:
         self._window_visible = True
         self._watch_hyprland = watch_hyprland
         self._hyprland: HyprlandWatcher | None = None  # imported on Linux only
+        self._minimized = False  # as GTK reports it; no frames are held back for it
+        self._fetching = 0  # installs and updates not yet at their trust prompt
+        self._install_prompt: str | None = None  # the prompt the shell is showing
+        # Where the host can end the web process of a hidden window, it does the unloading.
+        self._unload: HiddenUnload | None = None
+        if web_process is not None:
+            self._unload = HiddenUnload(
+                web_process,
+                seconds=lambda: self.settings.data["unloadHiddenSeconds"],
+                blocked=self._must_keep_the_page,
+                confirm_hidden=self._still_hidden,
+                before_end=self.servers.control.release,
+            )
 
     # --- lifecycle ------------------------------------------------------------------------
 
@@ -265,6 +280,8 @@ class Host:
             await asyncio.to_thread(self.settings.close)  # flush even if a step above raised
 
     async def _stop_parts(self) -> None:
+        if self._unload is not None:
+            self._unload.close()
         if self._hyprland is not None:
             await self._hyprland.stop()
         if self._stats_task is not None:
@@ -376,6 +393,7 @@ class Host:
             "dev": self.dev,
             "refreshHz": self._refresh_hz,
             "scale": self._scale,
+            "hostUnloads": self._unload is not None,
             **self.media.hello_fields(),
         }
 
@@ -405,6 +423,30 @@ class Host:
         self._spawn(self.servers.control.broadcast_json(self._window_visibility()))
         if visible:
             self._read_monitor_soon()
+        self._follow_hidden()
+
+    def set_window_minimized(self, minimized: bool) -> None:
+        """On the loop: GTK says the window was minimized or restored."""
+        self._minimized = minimized
+        self._follow_hidden()
+
+    def _follow_hidden(self) -> None:
+        if self._unload is not None:
+            self._unload.set_hidden(self._minimized or not self._window_visible)
+
+    async def _still_hidden(self) -> bool:
+        """Asked right before the web process is ended; any doubt means visible."""
+        if self._minimized or self._hyprland is None:
+            return True
+        return await self._hyprland.confirm_hidden()
+
+    def _must_keep_the_page(self) -> bool:
+        installing = self._fetching > 0 or self._install_prompt is not None
+        return self.dev or self.bench is not None or installing
+
+    def _refresh_unload(self) -> None:
+        if self._unload is not None:
+            self._unload.refresh()
 
     def _window_visibility(self) -> dict[str, Any]:
         return {"type": "windowVisibility", "visible": self._window_visible}
@@ -438,6 +480,9 @@ class Host:
                 self.pipeline.resume()
             else:
                 self.pipeline.pause()
+        if not n and self._install_prompt is not None:  # the prompt went with its page
+            self._install_prompt = None
+            self._refresh_unload()
 
     def _on_message(self, client: TextSocket, msg: dict[str, Any]) -> None:
         if self.bench is not None:
@@ -461,6 +506,7 @@ class Host:
                 self._spawn(self._broadcast_visualizers())
             case "settings":
                 self.settings.update({k: v for k, v in msg.items() if k in SHELL_SETTINGS})
+                self._refresh_unload()
             case "install":
                 self._spawn(self._prompt(self.registry.prepare_install, msg["url"]))
             case "update":
@@ -715,12 +761,23 @@ class Host:
 
     async def _prompt(self, prepare: Callable[[str], PendingInstall], arg: str) -> None:
         """Fetch + validate, then show the trust prompt (install and update share this)."""
+        self._fetching += 1
+        self._refresh_unload()
+        try:
+            await self._fetch_and_prompt(prepare, arg)
+        finally:
+            self._fetching -= 1
+            self._refresh_unload()
+
+    async def _fetch_and_prompt(self, prepare: Callable[[str], PendingInstall], arg: str) -> None:
         try:
             pending = await asyncio.to_thread(prepare, arg)
         except Exception as e:  # user-facing boundary: report, don't crash the loop
             log.warning("install of %s failed: %s", arg, e)
             await self._send_all({"type": "installResult", "id": "", "ok": False, "error": str(e)})
             return
+        if self.servers.control.client_count:
+            self._install_prompt = pending.id
         await self._send_all(
             {
                 "type": "installPrompt",
@@ -732,6 +789,14 @@ class Host:
         )
 
     async def _confirm(self, pending_id: str, accept: bool) -> None:
+        try:
+            await self._answer_install(pending_id, accept)
+        finally:
+            if self._install_prompt == pending_id:
+                self._install_prompt = None
+                self._refresh_unload()
+
+    async def _answer_install(self, pending_id: str, accept: bool) -> None:
         if not accept:
             await asyncio.to_thread(self.registry.cancel_install, pending_id)
             await self._send_all(

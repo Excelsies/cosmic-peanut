@@ -373,3 +373,11 @@ async def test_read_scale_asks_now_and_keeps_the_last_one_when_it_cannot(hypr, f
     hypr.monitors = None  # "unknown request"
     assert await w.read_scale() == 1.0
     assert w.scale == 1.0
+
+
+@pytest.mark.asyncio
+async def test_hidden_is_not_confirmed_without_the_events_that_would_undo_it(hypr, folder: Path):
+    """No event socket means a later show would go unheard."""
+    hypr.clients = [client(21)]
+    w = HyprlandWatcher(folder, PID, Changes())
+    assert not await w.confirm_hidden()

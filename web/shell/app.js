@@ -81,6 +81,7 @@ export function createApp(deps) {
     root.style.setProperty("--visual-opacity", String(settings.transparent ? settings.visualOpacity : 1));
   };
   let dev = false;
+  let hostUnloads = false; // the host ends this web process itself when hidden (Linux)
   let refreshHz = 0; // the window's monitor; 0 = unknown
   let scale = 0; // its true scale; 0 = unknown
   let overlaysHidden = false;
@@ -486,10 +487,6 @@ export function createApp(deps) {
     if (visible()) return; // shown, and the event is still on its way
     unloaded = true;
     pluginHost.dispose();
-    // A request to release the web process's freed memory would go here. Measured with Bars on
-    // WebKitGTK: it frees the canvas buffers only if the frames leave the DOM at once (web GPU
-    // 91 MB); with `drop()`'s 100 ms delayed removal they stay held (213 MB) until the window
-    // composites again (107 MB).
   }
 
   /** Follows visibility and the setting: one timer while hidden, a load on show. */
@@ -503,6 +500,7 @@ export function createApp(deps) {
       return;
     }
     hiddenSince ??= Date.now();
+    if (hostUnloads) return;
     const s = settings.unloadHiddenSeconds;
     if (!unloaded && s > 0) unloadTimer = setTimeout(unload, Math.max(0, hiddenSince + s * 1000 - Date.now()));
   }
@@ -797,6 +795,7 @@ export function createApp(deps) {
         sources = msg.sources;
         activeSource = msg.activeSource;
         dev = msg.dev;
+        hostUnloads = msg.hostUnloads;
         if (dev) for (const line of logLines.splice(0)) log(line);
         refreshHz = msg.refreshHz;
         scale = msg.scale;

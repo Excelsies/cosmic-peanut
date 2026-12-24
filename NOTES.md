@@ -240,6 +240,29 @@ spike (`.tmp/player-spike`, throwaway) before this was written:
   verified unchanged): the stream linked to the null sink only, position tracked wall time
   (1.97 s after 2.0 s), the click grid played.
 
+## Free memory when hidden (2026-12-23)
+
+- **Linux ends the web process, macOS unloads the plugins.** Disposing the plugin iframes left
+  Bars' GPU memory in place; ending the process frees all of the web process's memory, with public
+  API. macOS would need a private call, so it keeps the shell-side unload (docs/protocols.md §4).
+- **Measured** (NVIDIA, hidden window, real Hyprland watcher, 5 s setting, player playing to a
+  fake sink, 25 returns per run; RAM is Pss_Anon + SwapPss of the web process, GPU is its
+  `nvidia-smi pmon` figure):
+
+  | Drawn | Visualizer | Web RAM / GPU shown | While ended | First draw after show, median (max) |
+  | --- | --- | --- | --- | --- |
+  | 2560x1440 | Bars | 70 MB / 253 MiB | 0 / 0 | 296 (519) ms |
+  | 2561x1440 | Undertow | 100 MB / 324 MiB | 0 / 0 | 352 (447) ms |
+  | 3840x2160 | Bars | 67 MB / 532 MiB | 0 / 0 | 387 (571) ms |
+  | 3840x2160 | Undertow | 88 MB / 466 MiB | 0 / 0 | 349 (437) ms |
+
+  The host keeps its own GPU memory (72-168 MiB, by window size). No audio gap over 60 ms.
+- **The host grows with every page load** (not only these): about +50 MB over 22 returns, and
+  102 to 207 MB over 180, slowing. A bare `reload()` grows it too. It is mostly glibc arenas kept
+  by the host's many threads: with `MALLOC_ARENA_MAX=2`, 90 returns went 85 to 108 MB (default:
+  102 to 189). Allocator settings are unchanged. The in-process host (no GTK or WebKit) levels
+  off near 48 MB for 240 returns, then reads 58 MB at 480.
+
 ## Beat tracking: Ballroom harness and a new tracker (2026-10-22)
 
 `uv run python -m tools.beat_eval` streams all 698 Ballroom clips hop by hop through the real

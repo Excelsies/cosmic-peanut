@@ -378,3 +378,20 @@ def test_hidden_window_pauses_the_watchdog_until_visible_again(
     clock.now += 0.2
     channel.check_watchdog()
     assert rec.hangs == 1
+
+
+def test_the_shell_after_a_release_is_watched_as_a_visible_one(
+    channel: ControlChannel, rec: Recorder, clock: FakeClock
+) -> None:
+    """The released shell had said it was hidden; the next one beats before it says anything."""
+    old, new = FakeClient(), FakeClient()
+    channel.connect(old)
+    channel.handle_text(old, '{"type":"visibility","visible":false}')
+    channel.release()
+    assert channel.client_count == 0
+    channel.connect(new)
+    for _ in range(6):
+        clock.now += 0.5
+        beat(channel, new)
+        channel.check_watchdog()
+    assert rec.hangs == 0
