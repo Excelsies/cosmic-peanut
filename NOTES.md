@@ -257,32 +257,62 @@ spike (`.tmp/player-spike`, throwaway) before this was written:
   | 3840x2160 | Undertow | 88 MB / 466 MiB | 0 / 0 | 349 (437) ms |
 
   The host keeps its own GPU memory (72-168 MiB, by window size). No audio gap over 60 ms.
-- **The host limits itself to two malloc arenas** (`memory.limit_arenas`, glibc only; a user's
-  `MALLOC_ARENA_MAX` wins). Without it the host grew with every page load: each of its threads got
-  an arena of its own (24 in all) and freed memory stayed there, which `malloc_trim` hands back only
-  in part. The threads are mostly the asyncio default executor serving static files (8 to 28). Over
-  60 returns glibc's free bytes went from 40 to 82 MB while bytes in use rose 5 MB. Capping the
+- **The host limits itself to four malloc arenas** (`memory.limit_arenas`, glibc only; a user's
+  `MALLOC_ARENA_MAX` wins). Without a limit the host grows with every page load: each of its threads
+  gets an arena of its own (24 in all) and freed memory stays there, which `malloc_trim` hands back
+  only in part. The threads are mostly the asyncio default executor serving static files (8 to 28).
+  Over 60 returns glibc's free bytes go from 40 to 82 MB while bytes in use rise 5 MB. Capping the
   executor at 4 threads leaves 24 arenas and about 60% of the growth. 2 s after ending the web
-  process the host also trims (under 2 ms in the runs below).
-- **Host memory** (Pss_Anon + SwapPss, one run each unless noted, hidden window, 1 s setting, player playing;
-  "before" is the same tree without the arena limit and the trim):
+  process the host also trims (about 1 ms).
+- **Host memory** (Pss_Anon + SwapPss, one run each unless noted, hidden window, 1 s setting, player
+  playing; "before" is the same tree without the arena limit and the trim):
 
   | | Before | After |
   | --- | --- | --- |
-  | Start-up, 2560x1440 | 82 MB | 81 MB |
-  | Shown for 12 s | 100 MB | 82 MB |
-  | 2560x1440, hidden after 1 / 30 / 60 / 90 returns | 101 / 148 / 170 / 185 MB | 81 / 91 / 97 / 101 MB |
-  | 3840x2160, hidden after 25 returns | 189 MB | 89 MB |
-  | Three minutes shown, a switch every 10 s, at the end (3 and 2 runs) | 110-112 MB | 88 MB |
+  | Start-up, 2560x1440 | 101 MB | 91-103 MB |
+  | Shown for 12 s | 116-118 MB | 98-119 MB |
+  | 2560x1440, hidden after 1 / 30 / 60 / 85 returns | 114 / 156 / 166 / 175 MB | 97 / 105 / 111 / 115 MB |
+  | 3840x2160, hidden after 25 returns | 164 MB | 91 MB |
+  | Three minutes shown, a switch every 10 s, at the end (3 runs each) | 108-122 MB | 98-118 MB |
 
-  First draw after a show, median (max): 295 (500) before and 318 (428) ms after at 2560x1440,
-  325 (472) and 316 (394) ms at 3840x2160. On a monitor where GTK draws at scale 2, the three
-  minutes end at 144 MB before and 103 MB after. Analysis p50 0.17 ms and p99 0.41 ms both ways. With 8
-  threads allocating flat out, analysis p99 is about 0.74 ms with two arenas and 0.62 ms without.
-- **What still grows:** 20 MB over 90 returns, slowing. About 30-50 KB a return is memory in use,
-  by native code that runs only with the real window: Python's objects stay flat, and the host
-  without GTK or WebKit levels off at 22 MB in use over 1300 shell connects. Right after a return
-  the host can read up to 17 MB above its hidden figure until the next trim.
+  The saving shows over hides and shows; three minutes shown show little of it. First draw after a
+  show, median (max): 252 (292) before and 258 (332) ms after at 2560x1440, 261 (286) and 270 (335)
+  ms at 3840x2160. Analysis p50 0.12 ms and p99 0.3 ms both ways. With 8 threads allocating flat
+  out, analysis p99 is about 0.6 ms with four arenas and 0.45 ms without a limit.
+- **What still grows:** 19 MB between return 1 and return 85, slowing. About 30-50 KB a return is
+  memory in use, by native code that runs only with the real window: Python's objects stay flat,
+  and the host without GTK or WebKit rises slowly, 20 to 22-23 MB in use from 100 to 1300 shell
+  connects.
+
+### Arena count and skipped analysis hops
+
+A skipped (dropped) hop is picture data: analysis fell behind and went straight to the newest
+10.7 ms of audio, or a finished frame was replaced before the web view took it. The sound does not
+pass through analysis: the sink has its own GStreamer branch and thread.
+
+Fewer arenas mean more threads wait for each other when one stalls inside an arena, for instance on
+a page that has to come back from swap. Runs of 3 minutes at 2560x1440, scale 1, player playing;
+each figure is one run's skipped hops:
+
+| Case | No limit | 2 arenas | 4 arenas (shipped) | 8 arenas |
+| --- | --- | --- | --- | --- |
+| Ordinary use | 0 in 13 runs | 0 in 9 runs, 30 in one | 0, 0, 0 | - |
+| Library scan (2,000 files, rescanned while playing) | 0, 0, 0 | 0, 0, 0 | 0, 0, 1 | - |
+| Opening that folder every 20 s | 0, 0, 0 | 0, 0, 0 | 1, 0, 0 | - |
+| Host's own memory paged out every second | 2, 3, 9 | 17, 14, 14 | 4, 4, 3 | 7, 4, 6 |
+
+- **Two arenas skip more hops when memory is short.** The run with 30 (rising steadily, longest
+  wait between audio blocks 54 ms against 12-20 ms in the others) was on a machine swapping about
+  40,000 pages a second, 2.5 times the rate of any run beside it. Forced paging reproduces the
+  difference. Four arenas are level with no limit there.
+- **Forced paging** is `madvise(MADV_PAGEOUT)` on every anonymous mapping of the host, harsher than
+  ordinary swapping.
+- **Sound:** buffers reaching the sink after their play time were counted in the runs above (except
+  the 30-drop run and others of its session): none, except 1-2 in about 4,700 per run under forced
+  paging, at every arena count.
+- **Opening a folder** restarts playback, and the silence while the first folder of a session opens
+  was 47-59 ms in 6 runs without a limit, 48-119 ms in 7 with two arenas and 49-120 ms in 6 with
+  four. The longer cases are not explained.
 
 ## Beat tracking: Ballroom harness and a new tracker (2026-10-22)
 

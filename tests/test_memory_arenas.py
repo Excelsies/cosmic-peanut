@@ -58,9 +58,9 @@ def arenas_after(setup: str, **env: str) -> int:
 
 
 @linux
-def test_threads_share_two_arenas_once_limited():
+def test_threads_share_four_arenas_once_limited():
     assert arenas_after("") > 2  # what the limit is for
-    assert arenas_after("from tidalviz import memory; assert memory.limit_arenas()") <= 2
+    assert arenas_after("from tidalviz import memory; assert memory.limit_arenas()") == 4
 
 
 @linux
@@ -71,6 +71,12 @@ def test_threads_share_two_arenas_once_limited():
 def test_the_users_own_arena_setting_wins(env: dict[str, str]):
     n = arenas_after("from tidalviz import memory; assert not memory.limit_arenas()", **env)
     assert n == 6
+
+
+@linux
+def test_an_unrelated_glibc_tunable_still_gets_the_limit():
+    setup = "from tidalviz import memory; assert memory.limit_arenas()"
+    assert arenas_after(setup, GLIBC_TUNABLES="glibc.malloc.tcache_count=0") == 4
 
 
 @linux
@@ -87,7 +93,7 @@ except ImportError:
 else:
     raise AssertionError("main went past the webview import")
 """
-    assert arenas_after(setup) <= 2
+    assert arenas_after(setup) == 4
 
 
 def test_a_libc_without_mallopt_warns_and_goes_on(

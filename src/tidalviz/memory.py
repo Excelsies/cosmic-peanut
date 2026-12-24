@@ -2,10 +2,12 @@
 
 glibc gives threads their own malloc arenas (up to 8 per core), and keeps what a thread freed in
 its arena. The host has many short-lived requests served by many threads, so each page load left
-more free memory resident (NOTES.md, "Free memory when hidden"). `limit_arenas` has them share a
-few. `release_free_memory` (`malloc_trim(0)`) returns the free pages of every arena, after a burst
-such as the library scan or the end of the web process. Only one trim runs at a time: it takes each
-arena's lock in turn, so concurrent callers return at once instead of stacking up.
+more free memory resident (NOTES.md, "Free memory when hidden"). `limit_arenas` has them share
+four: fewer keep less, but with two, threads held each other up while pages came back from swap, and
+analysis skipped hops. `release_free_memory` (`malloc_trim(0)`) returns the free pages of every
+arena, after a burst such as the library scan or the end of the web process. Only one trim runs at a
+time: it takes each arena's lock in turn, so concurrent callers return at once instead of stacking
+up.
 """
 
 import ctypes
@@ -20,7 +22,7 @@ from collections.abc import Mapping
 log = logging.getLogger(__name__)
 _TRIM_LOCK = threading.Lock()
 M_ARENA_MAX = -8  # <malloc.h>
-ARENA_MAX = 2
+ARENA_MAX = 4
 
 
 def limit_arenas(environ: Mapping[str, str] = os.environ) -> bool:
