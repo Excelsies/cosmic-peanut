@@ -53,7 +53,8 @@ CLICK_INTERVAL_S = 2.0
 # Between clicks for new plugin iframes: under any two switches, over a burst of requests.
 EARLY_CLICK_INTERVAL_S = 0.1
 MAX_NOTICES = 20  # statuses kept for a shell that has not connected yet
-RECOVER_INTERVAL_S = 60.0  # a web view that keeps failing after a reload must not loop
+RECOVER_INTERVAL_S = 60.0  # how long a hang reload counts against what was showing
+RESTARTED_TEXT = "The visualizer stopped responding, so Tidalviz restarted it."
 STATS_INTERVAL_S = 1.0
 SCALE_WAIT_S = 0.25  # `hello` and the stats tick never wait longer for Hyprland's scale
 MONITOR_READS_S = (0.0, 0.05, 0.15, 0.4)  # after a show or a move: the pause before each
@@ -151,6 +152,7 @@ class Host:
         bench_key: str | None = None,
         watch_hyprland: bool = False,
         web_process: WebProcess | None = None,
+        clock: Callable[[], float] = time.monotonic,  # for the heartbeat watchdog and recovery
     ) -> None:
         root.mkdir(parents=True, exist_ok=True)
         self.settings = Settings(root / "settings.json")
@@ -179,11 +181,15 @@ class Host:
             on_connect=self._on_connect,
             on_hang=self._on_hang,
             hang_after=hang_after,
+            clock=clock,
         )
         self._loop: asyncio.AbstractEventLoop | None = None
         self._last_click = -CLICK_INTERVAL_S
         self._last_early_click = -EARLY_CLICK_INTERVAL_S
-        self._last_recover = -RECOVER_INTERVAL_S
+        self._clock = clock
+        # Visualizer showing at a hang (None: nothing that can be disabled) -> the time of its
+        # last hang reload. Only the last `RECOVER_INTERVAL_S` are kept.
+        self._hang_reloads: dict[str | None, float] = {}
         self._throttled: bool | None = None
         self._refresh_hz = 0.0
         self._scale = 0.0  # the window's monitor's true scale (Hyprland), 0 = unknown
@@ -409,6 +415,8 @@ class Host:
             self._scale = await self._read_scale(self._hyprland)
         await self.servers.control.send_json(client, self.hello(apps))
         await self.servers.control.send_json(client, self._window_visibility())
+        if client not in self.servers.control.clients:  # released or gone: they are the next one's
+            return
         notices, self._notices = self._notices, []
         for msg in notices:
             await self.servers.control.send_json(client, msg)
@@ -433,7 +441,8 @@ class Host:
 
     def window_closing(self) -> None:
         """On the loop: the window is about to go. A closed window reads as visible (no doubt
-        counts as hidden), which must not reload its page."""
+        counts as hidden), which must not reload its page, and a page going silent is no hang."""
+        self._closing = True
         if self._unload is not None:
             self._unload.close()
 
@@ -464,17 +473,30 @@ class Host:
         return {"type": "windowVisibility", "visible": self._window_visible}
 
     def _on_hang(self) -> None:
-        """No heartbeat for 2 s: a plugin froze the shared WebContent process (spike).
-        Disable the active visualizer so the reload doesn't hang again, then kill-and-reset."""
-        now = time.monotonic()
-        if now - self._last_recover < RECOVER_INTERVAL_S:
-            log.warning(
-                "shell stopped responding again within %.0f s; not reloading", RECOVER_INTERVAL_S
-            )
+        """No heartbeat for 2 s: a plugin froze the shared WebContent process (spike), or the
+        computer is too busy to run it. Kill-and-reset; the active visualizer is disabled only if
+        it was already showing at a hang at most `RECOVER_INTERVAL_S` ago.
+
+        This cannot loop: within that time each visualizer gets one restart and one disable, and
+        a page with nothing left to disable gets one reload."""
+        if self._closing:
             return
-        self._last_recover = now
-        key = self.settings.data["active"]
-        if key is not None:
+        now = self._clock()
+        self._hang_reloads = {
+            k: t for k, t in self._hang_reloads.items() if now - t <= RECOVER_INTERVAL_S
+        }
+        # `active` can still name a disabled one: the reloaded shell hasn't said what it shows.
+        key: str | None = self.settings.data["active"]
+        if key not in {v["key"] for v in self.registry.visualizers() if not v["disabled"]}:
+            key = None
+        again = key in self._hang_reloads
+        if again and key is None:
+            log.warning("shell stopped responding again with nothing to disable; not reloading")
+            return
+        self._hang_reloads[key] = now
+        if key is None:
+            log.warning("shell stopped responding; recovering")
+        elif again:
             self.registry.disable(key)
             self._notices.append(
                 {
@@ -483,7 +505,12 @@ class Host:
                     "reason": "It froze the window, so Tidalviz reloaded without it.",
                 }
             )
-        log.warning("shell stopped responding; recovering (disabled %s)", key)
+            log.warning("shell stopped responding again; disabled %s and recovering", key)
+        else:
+            self._notices.append({"type": "status", "level": "warn", "text": RESTARTED_TEXT})
+            log.warning("shell stopped responding; recovering (showing %s)", key)
+        # The kill is only queued for the GUI thread: the page may still be heard until then.
+        self.servers.control.release()
         self.window.recover_webview()
 
     def _on_client_count(self, n: int) -> None:
@@ -515,6 +542,7 @@ class Host:
                 self._spawn(self._set_source(msg["id"]))
             case "enable":
                 self.registry.enable(msg["key"])
+                self._hang_reloads.pop(msg["key"], None)  # the user's say: a clean slate
                 self._spawn(self._broadcast_visualizers())
             case "settings":
                 self.settings.update({k: v for k, v in msg.items() if k in SHELL_SETTINGS})
@@ -528,7 +556,8 @@ class Host:
             case "rollback":
                 self._spawn(self._registry_op("Rollback", self.registry.rollback, msg["repo"]))
             case "remove":
-                self._spawn(self._registry_op("Remove", self.registry.remove, msg["repo"]))
+                repo, gone = msg["repo"], self._forget_hangs
+                self._spawn(self._registry_op("Remove", self.registry.remove, repo, gone))
             case "openPermissions":
                 if PERMISSIONS_URL is not None:
                     self._open_url(PERMISSIONS_URL)
@@ -825,7 +854,19 @@ class Host:
         await self._send_all({"type": "installResult", "id": pending_id, "ok": True})
         await self._broadcast_visualizers()
 
-    async def _registry_op(self, what: str, fn: Callable[[str], Any], repo: str) -> None:
+    def _forget_hangs(self, repo: str) -> None:
+        """A removed repo's visualizers start afresh if they are added back."""
+        self._hang_reloads = {
+            k: t for k, t in self._hang_reloads.items() if not (k or "").startswith(f"{repo}/")
+        }
+
+    async def _registry_op(
+        self,
+        what: str,
+        fn: Callable[[str], Any],
+        repo: str,
+        then: Callable[[str], None] | None = None,  # on success, before the new list goes out
+    ) -> None:
         try:
             await asyncio.to_thread(fn, repo)
         except Exception as e:
@@ -833,6 +874,8 @@ class Host:
                 {"type": "status", "level": "error", "text": f"{what} failed: {e}"}
             )
             return
+        if then is not None:
+            then(repo)
         await self._broadcast_visualizers()
 
     async def _add_folder(self, path: str | None) -> None:

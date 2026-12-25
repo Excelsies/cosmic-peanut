@@ -1,6 +1,7 @@
 """Runs the plugin server, the shell server, the frame hub and the control channel together."""
 
 import secrets
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,7 @@ class HostServers:
         on_connect: Callable[[TextSocket], None] | None = None,
         on_hang: Callable[[], None] | None = None,
         hang_after: float = HANG_AFTER_S,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.token = secrets.token_urlsafe(32)
         self.hub = FrameHub()
@@ -45,6 +47,7 @@ class HostServers:
             on_connect=on_connect,
             on_hang=on_hang,
             hang_after=hang_after,
+            clock=clock,
         )
         self._web_dir = web_dir
         self._dev = dev

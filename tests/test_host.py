@@ -300,7 +300,8 @@ async def test_many_looks_at_once_read_the_monitor_on_one_schedule(
     """Every Hyprland event burst asks for the readings; they must not pile up."""
     monkeypatch.setattr("tidalviz.host.STATS_INTERVAL_S", 30.0)
     window = LateReadWindow(60.0)
-    h = await started_host(tmp_path, window)
+    # This shell never beats: on a stopped clock it is not taken for hung and let go.
+    h = await started_host(tmp_path, window, clock=lambda: 0.0)
     try:
         shell = await connect(h, http)
         await shell.next_json("hello")
@@ -476,31 +477,26 @@ async def test_dev_folder_becomes_active_and_hot_reloads(tmp_path: Path, window:
 
 
 @pytest.mark.asyncio
-async def test_missed_heartbeats_disable_the_active_visualizer_and_recover(
+async def test_missed_heartbeats_make_the_watchdog_recover_the_web_view(
     tmp_path: Path, window: FakeWindow, http
 ):
+    """The running watchdog on the host's clock; the rules are in test_hang_recovery.py."""
+    now = 1000.0
     h = Host(
         root=tmp_path / "home",
         builtin_dirs=BUILTINS,
         source_id="synthetic:demo",
         window=window,
-        hang_after=0.3,
+        clock=lambda: now,
     )
     await h.start()
     try:
         shell = await connect(h, http)
         await shell.next_json("hello")
-        await shell.send({"type": "select", "key": "builtin/orbit"})
-        await asyncio.sleep(0.8)  # no heartbeats: the watchdog fires
-        assert window.calls.count("recover") == 1
-        await shell.ws.close()
-
-        again = await connect(h, http)  # the reloaded web view reconnects
-        hello = await again.next_json("hello")
-        orbit = next(v for v in hello["visualizers"] if v["key"] == "builtin/orbit")
-        assert orbit["disabled"] is True
-        disabled = await again.next_json("disabled")
-        assert disabled["key"] == "builtin/orbit" and "froze" in disabled["reason"]
+        now += 2.0  # no heartbeat for that long
+        async with asyncio.timeout(5):
+            while "recover" not in window.calls:
+                await asyncio.sleep(0.01)
     finally:
         await h.stop()
 

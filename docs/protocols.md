@@ -234,7 +234,7 @@ Host → shell:
 | `installPrompt` | `id`, `url`, `commit`, `visualizers: {id,name}[]` — trust prompt |
 | `installResult` | `id`, `ok`, `error?` |
 | `updates` | `repos: {repo, commit, message}[]` |
-| `disabled` | `key`, `reason` — hung/crashed plugin was disabled |
+| `disabled` | `key`, `reason` — a plugin that hung again was disabled |
 | `display` | `refreshHz`, `scale` (as in `hello`) — the window's monitor refresh rate or true scale changed. Polled 1/s while a shell is connected, and read again at once when the window is shown or (Hyprland) may have moved. Hyprland is also asked for the scale on every one of these polls, since a move or a `hyprctl keyword monitor` may post no event (and after its events, moves and `configreloaded`); a poll or `hello` waits at most 0.25 s for it. Not read while the window is hidden: the last values stand |
 | `windowVisibility` | `visible: bool` — whether the window is on screen as far as the host can tell; sent after every `hello` and on every change. Only Hyprland (Linux) is watched (`tidalviz.hyprland`: socket2 events, then `j/clients` + `j/monitors`): hidden means no window of the host process is mapped on a monitor's active or open special workspace, and none is pinned, with no screencast seen running (only casts whose start the watcher saw while connected; Hyprland re-sends a session's start after every 500 ms pause in its frames). Everywhere else, and whenever Hyprland can't be read, it stays `true` (fail open; `TIDALVIZ_HYPRLAND_VISIBILITY=0` turns the watcher off). While `false` the host sends no frames. The shell treats the window as visible only when this and `document.visibilityState` both say so; either one hiding it pauses plugins (§5 `visibility`), the ready timeout and auto-cycle, and sends `visibility`. What happens after `unloadHiddenSeconds` of this: see below the table |
 
@@ -272,7 +272,7 @@ Shell → host:
 
 | type | Fields |
 | --- | --- |
-| `heartbeat` | `t` — every 500 ms; 2 s without one (counted from connect or the last heartbeat, while ≥1 client is connected) ⇒ host reloads the web view with the active visualizer disabled |
+| `heartbeat` | `t` — every 500 ms; 2 s without one (counted from connect or the last heartbeat, while ≥1 client is connected) ⇒ a hang: the host kills and reloads the web view (see "Hang recovery" below) |
 | `visibility` | `visible` — the window was hidden/minimized or shown (the page's visibility AND the host's `windowVisibility`); also sent on every `hello`, since the host keeps it across reconnects; the hang watchdog pauses while hidden (WebKit throttles hidden pages' timers past 2 s) |
 | `select` | `key` — active visualizer changed (persisted) |
 | `params` | `key`, `values` (full set, persisted) |
@@ -293,6 +293,33 @@ Shell → host:
 | `playerSelect` | `index` — play that queue entry (a stale index is ignored; an entry already known unplayable gets a `status` instead) |
 | `playerClear` | — stop and empty the queue |
 | `openPermissions` | — user pressed the permission-help button; on macOS the host opens System Settings at the audio-capture privacy pane (Linux capture needs no permission: ignored) |
+
+**Hang recovery.** The host remembers, for 60 s, each hang reload and the visualizer showing at it
+(the saved `active`).
+
+- A visualizer's first hang reloads the web view with it still active and enabled, and sends the new
+  shell a `status` (`warn`): `The visualizer stopped responding, so Tidalviz restarted it.`
+- If it hangs again within 60 s of that reload (60 s exactly is within), whatever hung in between,
+  it is disabled (saved), the web view is reloaded without it and the shell gets `disabled`.
+- With nothing to disable (no `active` visualizer, or one that is disabled or not installed, as when
+  a reloaded page freezes before its shell has sent `select`) there is one reload per 60 s and no
+  notice. A further hang within that time is not reloaded, and since the watchdog only re-arms on a
+  heartbeat or a new connection, a page that stays frozen then stays so until the app is relaunched.
+- `enable` forgets that visualizer's hang, and removing its repo forgets those of all its
+  visualizers, so the next one is a first hang again.
+- Before each such reload the host releases the page: nothing it still sends counts, and the notice
+  waits for the new one. A released page still connected 10 s after the kill was requested (the
+  kill has not happened yet, or it failed) has its socket closed, so it reconnects and is watched
+  again. The same 10 s applies to a page released by the hidden unload (see "Free memory when
+  hidden").
+- Known limit: if the GUI thread, which carries out the kill, stalls for more than 10 s while the
+  old page is still running, that page can rejoin and take the "restarted" notice, and a further
+  silence would count as a second hang.
+
+This cannot loop: in any 60 s a visualizer gets at most one restart and one disable, a disabled one
+is only enabled by the user, and everything else shares one reload. A visualizer that freezes less
+often than once a minute is restarted each time and never disabled. On Linux a closing window is
+never reloaded; neither a hidden shell nor a page the host ended on purpose counts as hung.
 
 Persisted settings change in memory at once; the file write (atomic, fsynced) runs on one worker thread, never the event loop. Writes are ordered and coalesce: a burst saves only the newest state, and the host's stop flushes the last one (bounded wait). A failed write logs a warning (path and error, never sent to the shell) and the next change tries again. A kill or crash within a few milliseconds of a change can lose that change (it used to be on disk before the handler returned); a normal quit flushes it.
 

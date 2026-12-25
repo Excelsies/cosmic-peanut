@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Callable
-from typing import Any
+from typing import Any, cast
 
 import aiohttp
 import pytest
@@ -12,7 +12,7 @@ import pytest_asyncio
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from tidalviz.transport.control import MAX_MESSAGE_BYTES, ControlChannel, TextSocket
+from tidalviz.transport.control import MAX_MESSAGE_BYTES, REJOIN_AFTER_S, ControlChannel, TextSocket
 
 WsTestClient = TestClient[web.Request, web.Application]
 
@@ -352,6 +352,24 @@ async def test_close_disconnects_clients(
     await wait_for(lambda: rec.counts == [1, 0])
 
 
+@pytest.mark.asyncio
+async def test_a_real_socket_that_survives_a_release_is_closed(
+    ws_client: WsTestClient, channel: ControlChannel, rec: Recorder, clock: FakeClock
+) -> None:
+    ws = await ws_client.ws_connect("/ws")
+    await wait_for(lambda: rec.counts == [1])
+    channel.release()
+    clock.now += REJOIN_AFTER_S
+    channel.check_watchdog()
+    msg = await ws.receive(timeout=1)
+    assert msg.type == aiohttp.WSMsgType.CLOSE
+    again = await ws_client.ws_connect("/ws")  # what the shell does on a close
+    await wait_for(lambda: rec.counts == [1, 0, 1])
+    await again.send_str('{"type":"select","key":"a/b"}')
+    await wait_for(lambda: len(rec.messages) == 1)
+    await again.close()
+
+
 def test_on_connect_gets_each_new_client_once(clock: FakeClock) -> None:
     seen: list[object] = []
     channel = ControlChannel(lambda c, m: None, on_connect=seen.append, clock=clock)
@@ -395,3 +413,98 @@ def test_the_shell_after_a_release_is_watched_as_a_visible_one(
         beat(channel, new)
         channel.check_watchdog()
     assert rec.hangs == 0
+
+
+@pytest.mark.asyncio
+async def test_a_released_client_that_stays_connected_is_closed_so_it_can_join_again(
+    channel: ControlChannel, rec: Recorder, clock: FakeClock
+) -> None:
+    """The kill never happened: its page is alive, unheard, and would be so for good."""
+    c = FakeClient()
+    channel.connect(c)
+    channel.release()
+    clock.now += REJOIN_AFTER_S - 0.1
+    channel.check_watchdog()
+    await asyncio.sleep(0)
+    assert not c.closed
+    clock.now += 0.1
+    channel.check_watchdog()
+    await asyncio.sleep(0)
+    assert c.closed  # the shell reconnects on a closed socket
+    assert rec.hangs == 0
+    channel.handle_text(c, '{"type":"select","key":"a/b"}')
+    assert rec.messages == []  # this socket stays unheard
+
+
+class EndingSocket(FakeClient):
+    """A client for `serve` whose receive loop ends when `ended` is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ended = asyncio.Event()
+
+    def __aiter__(self) -> "EndingSocket":
+        return self
+
+    async def __anext__(self) -> aiohttp.WSMessage:
+        await self.ended.wait()
+        raise StopAsyncIteration
+
+
+@pytest.mark.asyncio
+async def test_a_released_client_that_has_gone_is_forgotten(
+    channel: ControlChannel, clock: FakeClock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The kill worked: there is nothing left to close or to report."""
+    c = EndingSocket()
+    serving = asyncio.create_task(channel.serve(cast(web.WebSocketResponse, c)))
+    await wait_for(lambda: channel.client_count == 1)
+    channel.release()
+    c.ended.set()
+    await serving
+    clock.now += REJOIN_AFTER_S
+    with caplog.at_level(logging.DEBUG, logger="tidalviz.transport.control"):
+        channel.check_watchdog()
+        await asyncio.sleep(0)
+    assert not c.closed
+    assert not caplog.records
+
+
+class SlowToClose(FakeClient):
+    """Its `close` does not return until `done` is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.closes = 0
+        self.done = asyncio.Event()
+
+    async def close(self) -> bool:
+        self.closes += 1
+        await self.done.wait()
+        return await super().close()
+
+
+@pytest.mark.asyncio
+async def test_a_survivor_that_is_slow_to_close_is_closed_once(
+    channel: ControlChannel, clock: FakeClock
+) -> None:
+    c = SlowToClose()
+    channel.connect(c)
+    channel.release()
+    clock.now += REJOIN_AFTER_S
+    for _ in range(3):
+        channel.check_watchdog()
+        await asyncio.sleep(0)
+        clock.now += REJOIN_AFTER_S
+    assert c.closes == 1
+    c.done.set()
+    await channel.close()
+
+
+@pytest.mark.asyncio
+async def test_close_closes_released_clients_too(channel: ControlChannel) -> None:
+    c = FakeClient()
+    channel.connect(c)
+    channel.release()
+    await channel.close()
+    assert c.closed

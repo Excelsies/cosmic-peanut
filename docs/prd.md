@@ -296,7 +296,7 @@ Plugins are untrusted code from the internet. Each runs in a sandboxed iframe on
 
 ### Hung plugins
 
-In WebKit, an iframe may share the shell's main thread, so a plugin stuck in an infinite loop can freeze the whole window. The renderer sends a heartbeat to the host every 500 ms. If it misses 2 s, the host reloads the web view with that visualizer disabled and tells the user why. Plugins that fail this way can be re-enabled manually.
+In WebKit, an iframe may share the shell's main thread, so a plugin stuck in an infinite loop can freeze the whole window. The renderer sends a heartbeat to the host every 500 ms. If it misses 2 s, the host reloads the web view with the same visualizer still active and tells the user it was restarted: a busy or swapping computer can stall a healthy visualizer that long. If the same visualizer freezes again within 60 s, the host disables it, reloads without it and tells the user why. The web view never reloads in an endless loop: when nothing is left to disable, it reloads at most once a minute, and a page that freezes again sooner stays frozen until the app is relaunched ([protocols](protocols.md) has the exact rule). Plugins disabled this way can be re-enabled manually.
 
 ## Performance
 
