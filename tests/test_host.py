@@ -300,7 +300,8 @@ async def test_many_looks_at_once_read_the_monitor_on_one_schedule(
     """Every Hyprland event burst asks for the readings; they must not pile up."""
     monkeypatch.setattr("tidalviz.host.STATS_INTERVAL_S", 30.0)
     window = LateReadWindow(60.0)
-    h = await started_host(tmp_path, window)
+    # This shell never beats: on a stopped clock it is not taken for hung and let go.
+    h = await started_host(tmp_path, window, clock=lambda: 0.0)
     try:
         shell = await connect(h, http)
         await shell.next_json("hello")

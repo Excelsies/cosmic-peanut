@@ -305,7 +305,11 @@ Shell → host:
   a reloaded page freezes before its shell has sent `select`) there is one reload per 60 s and no
   notice. A further hang within that time is not reloaded, and since the watchdog only re-arms on a
   heartbeat or a new connection, a page that stays frozen then stays so until the app is relaunched.
-- `enable` forgets that visualizer's hang, so its next one is a first hang again.
+- `enable` forgets that visualizer's hang, and removing its repo forgets those of all its
+  visualizers, so the next one is a first hang again.
+- Before each such reload the host releases the page (nothing it still sends counts, and the notice
+  waits for the new one); a released page still connected 10 s later (the kill never happened) has
+  its socket closed, so it reconnects and is watched again.
 
 This cannot loop: in any 60 s a visualizer gets at most one restart and one disable, a disabled one
 is only enabled by the user, and everything else shares one reload. A visualizer that freezes less

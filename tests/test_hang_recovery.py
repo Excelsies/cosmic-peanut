@@ -6,6 +6,8 @@ the watchdog check themselves, so nothing here depends on how long anything take
 """
 
 import asyncio
+import json
+import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -14,7 +16,7 @@ import aiohttp
 import pytest
 import pytest_asyncio
 
-from tests.test_host import BUILTINS, FakeWindow, Shell, connect
+from tests.test_host import BUILTINS, FakeWindow, Shell, connect, write_dev_plugin
 from tidalviz.host import Host
 from tidalviz.plugins import PluginRegistry
 from tidalviz.transport.control import HANG_AFTER_S
@@ -48,7 +50,7 @@ class Rig:
         self, host: Host, window: FakeWindow, clock: FakeClock, http: aiohttp.ClientSession
     ) -> None:
         self.host, self.window, self.clock = host, window, clock
-        self._http = http
+        self.http = http
         self._shell: Shell | None = None
         self.hung_at = clock.now  # when the last silent page was looked at
 
@@ -65,7 +67,7 @@ class Rig:
         """The (re)loaded page connects. Returns the notices the host kept for it."""
         if self._shell is not None:
             await self._shell.ws.close()
-        self._shell = await connect(self.host, self._http)
+        self._shell = await connect(self.host, self.http)
         await self._shell.next_json("hello")
         await self._shell.next_json("windowVisibility")
         # The notices follow at once. The reply to a request sent now comes after all of them.
@@ -263,3 +265,120 @@ async def test_a_hidden_page_that_goes_silent_is_no_hang(rig: Rig):
     await rig.select(BARS)  # handled after the visibility sent before it
     rig.freeze()
     assert rig.recoveries == 0 and rig.disabled() == set()
+
+
+# --- the page being killed can still be heard for a moment (the GUI thread does the killing) --
+
+
+async def freeze_then_hear(rig: Rig, msg: dict[str, Any]) -> None:
+    """The page freezes, and `msg` from it is read after the host decided to reload it. Handed to
+    the channel as its socket's receive loop does, so nothing has to be waited for."""
+    control = rig.host.servers.control
+    (dying,) = control.clients
+    rig.freeze()
+    control.handle_text(dying, json.dumps(msg))
+
+
+@pytest.mark.asyncio
+async def test_a_late_heartbeat_from_the_killed_page_is_no_second_hang(rig: Rig):
+    await rig.load()
+    await rig.select(BARS)
+    await freeze_then_hear(rig, {"type": "heartbeat", "t": 1})
+    rig.clock.now += HANG_AFTER_S  # and the kill takes that long
+    rig.host.servers.control.check_watchdog()
+    assert rig.recoveries == 1
+    assert rig.disabled() == set() and rig.saved_disabled() == set()
+
+
+@pytest.mark.asyncio
+async def test_a_late_select_from_the_killed_page_changes_nothing(rig: Rig):
+    await rig.load()
+    await rig.select(BARS)
+    await freeze_then_hear(rig, {"type": "select", "key": ORBIT})  # an auto-cycle tick
+    assert rig.host.settings.data["active"] == BARS  # what was restarted is what comes back
+
+
+@pytest.mark.asyncio
+async def test_the_killed_pages_unfinished_greeting_takes_no_notice(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+):
+    """A busy computer: the page froze while the host was still listing audio apps for it."""
+    listing, go_on = threading.Event(), threading.Event()
+
+    def slow_first_listing() -> list[Any]:
+        if not listing.is_set():
+            listing.set()
+            go_on.wait(5)
+        return []
+
+    await rig.load()
+    await rig.select(BARS)
+    await rig.shell.ws.close()
+    async with asyncio.timeout(5):
+        while rig.host.servers.control.client_count:
+            await asyncio.sleep(0)
+    monkeypatch.setattr("tidalviz.host.list_audio_apps", slow_first_listing)
+    dying = await connect(rig.host, rig.http)
+    assert await asyncio.to_thread(listing.wait, 5)
+    rig.freeze()
+    go_on.set()
+    await dying.next_json("windowVisibility")  # the rest of its greeting has been sent
+    assert await rig.load() == [RESTARTED]
+    assert await rig.load() == []
+
+
+@pytest.mark.asyncio
+async def test_the_page_after_the_reload_is_watched(rig: Rig):
+    await rig.load()
+    await rig.select(BARS)
+    await freeze_then_hear(rig, {"type": "heartbeat", "t": 1})
+    assert await rig.load() == [RESTARTED]
+    rig.freeze()  # this one really is stuck again
+    assert rig.recoveries == 2 and rig.disabled() == {BARS}
+    assert await rig.load() == [disabled_notice(BARS)]
+
+
+# --- removing a repo -------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_one_removed_and_added_again_starts_with_no_hang(rig: Rig, tmp_path: Path):
+    folder = tmp_path / "mine"
+    write_dev_plugin(folder)
+    repo = rig.host.registry.add_dev_folder(folder)
+    key = f"{repo}/pulse"
+    await rig.hang(key)
+    await rig.load()
+    await rig.shell.send({"type": "remove", "repo": repo})
+    await rig.shell.next_json("visualizers")
+    rig.host.registry.add_dev_folder(folder)
+    await rig.hang(key)
+    assert rig.recoveries == 2
+    assert rig.disabled() == set() and rig.saved_disabled() == set()
+    assert await rig.load() == [RESTARTED]
+
+
+@pytest.mark.asyncio
+async def test_a_removal_forgets_only_what_was_removed(rig: Rig, tmp_path: Path):
+    folder = tmp_path / "mine"
+    write_dev_plugin(folder)
+    repo = rig.host.registry.add_dev_folder(folder)
+    await rig.hang(BARS)
+    for gone in (repo, "builtin"):  # the second is refused: built-ins can't be removed
+        await rig.load()
+        await rig.shell.send({"type": "remove", "repo": gone})
+        await rig.shell.next_json("visualizers" if gone == repo else "status")
+    await rig.hang(BARS)
+    assert rig.disabled() == {BARS}
+
+
+@pytest.mark.asyncio
+async def test_a_page_that_is_not_reloaded_is_still_heard(rig: Rig):
+    await rig.hang()
+    await rig.hang()  # nothing to disable, too soon: left alone
+    assert rig.recoveries == 1
+    await rig.select(BARS)
+    rig.host.window_closing()
+    rig.freeze()
+    assert rig.host.servers.control.client_count == 1
+    await rig.select(ORBIT)

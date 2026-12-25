@@ -415,6 +415,8 @@ class Host:
             self._scale = await self._read_scale(self._hyprland)
         await self.servers.control.send_json(client, self.hello(apps))
         await self.servers.control.send_json(client, self._window_visibility())
+        if client not in self.servers.control.clients:  # released or gone: they are the next one's
+            return
         notices, self._notices = self._notices, []
         for msg in notices:
             await self.servers.control.send_json(client, msg)
@@ -507,6 +509,8 @@ class Host:
         else:
             self._notices.append({"type": "status", "level": "warn", "text": RESTARTED_TEXT})
             log.warning("shell stopped responding; recovering (showing %s)", key)
+        # The kill is only queued for the GUI thread: the page may still be heard until then.
+        self.servers.control.release()
         self.window.recover_webview()
 
     def _on_client_count(self, n: int) -> None:
@@ -552,7 +556,8 @@ class Host:
             case "rollback":
                 self._spawn(self._registry_op("Rollback", self.registry.rollback, msg["repo"]))
             case "remove":
-                self._spawn(self._registry_op("Remove", self.registry.remove, msg["repo"]))
+                repo, gone = msg["repo"], self._forget_hangs
+                self._spawn(self._registry_op("Remove", self.registry.remove, repo, gone))
             case "openPermissions":
                 if PERMISSIONS_URL is not None:
                     self._open_url(PERMISSIONS_URL)
@@ -849,7 +854,19 @@ class Host:
         await self._send_all({"type": "installResult", "id": pending_id, "ok": True})
         await self._broadcast_visualizers()
 
-    async def _registry_op(self, what: str, fn: Callable[[str], Any], repo: str) -> None:
+    def _forget_hangs(self, repo: str) -> None:
+        """A removed repo's visualizers start afresh if they are added back."""
+        self._hang_reloads = {
+            k: t for k, t in self._hang_reloads.items() if not (k or "").startswith(f"{repo}/")
+        }
+
+    async def _registry_op(
+        self,
+        what: str,
+        fn: Callable[[str], Any],
+        repo: str,
+        then: Callable[[str], None] | None = None,  # on success, before the new list goes out
+    ) -> None:
         try:
             await asyncio.to_thread(fn, repo)
         except Exception as e:
@@ -857,6 +874,8 @@ class Host:
                 {"type": "status", "level": "error", "text": f"{what} failed: {e}"}
             )
             return
+        if then is not None:
+            then(repo)
         await self._broadcast_visualizers()
 
     async def _add_folder(self, path: str | None) -> None:

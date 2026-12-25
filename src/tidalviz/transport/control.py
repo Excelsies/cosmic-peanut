@@ -20,6 +20,8 @@ log = logging.getLogger(__name__)
 
 MAX_MESSAGE_BYTES = 64 * 1024
 HANG_AFTER_S = 2.0
+# A released client still connected after this long was never ended: close it, so it rejoins.
+REJOIN_AFTER_S = 10.0
 
 
 class TextSocket(Protocol):
@@ -67,10 +69,11 @@ class ControlChannel:
         self._hang_after = hang_after
         self._max_bytes = max_message_bytes
         self._clients: list[TextSocket] = []
-        self._released: list[TextSocket] = []  # let go by `release`, not yet closed
+        # Let go by `release`, not yet disconnected: when, or None once its close was started.
+        self._released: dict[TextSocket, float | None] = {}
         self._last_beat: float | None = None  # None: watchdog disarmed
         self._hidden = False  # the shell reported its window hidden: watchdog paused
-        self._tasks: set[asyncio.Task[None]] = set()
+        self._tasks: set[asyncio.Future[object]] = set()
         self._watchdog: asyncio.Task[None] | None = None
 
     @property
@@ -97,7 +100,7 @@ class ControlChannel:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._watchdog
             self._watchdog = None
-        for client in list(self._clients):
+        for client in [*self._clients, *self._released]:
             with contextlib.suppress(Exception):
                 await client.close()
         if self._tasks:
@@ -128,9 +131,10 @@ class ControlChannel:
     def release(self) -> None:
         """The host is about to end the shell's process: stop counting and watching its clients
         now, and ignore whatever they still send. No heartbeat is missed, and the next shell
-        starts as visible."""
+        starts as visible. One that is still connected `REJOIN_AFTER_S` later (the end failed)
+        is closed by `check_watchdog`, so its page reconnects and is heard again."""
         for client in list(self._clients):
-            self._released.append(client)
+            self._released[client] = self._clock()
             self.disconnect(client)
         self._hidden = False
 
@@ -144,8 +148,7 @@ class ControlChannel:
                 # binary and other inbound messages are ignored
         finally:
             self.disconnect(ws)
-            if ws in self._released:
-                self._released.remove(ws)
+            self._released.pop(ws, None)
 
     async def send_json(self, client: TextSocket, msg: dict[str, Any]) -> bool:
         """Send one message; False if the client is gone (never raises for a closed socket)."""
@@ -205,19 +208,24 @@ class ControlChannel:
             log.exception("control: handler failed for %r", msg.get("type"))
             return
         if inspect.isawaitable(result):
-            task = asyncio.ensure_future(result)
-            self._tasks.add(task)
-            task.add_done_callback(self._task_done)
+            self._run(result)
 
-    def _task_done(self, task: asyncio.Task[None]) -> None:
+    def _run(self, work: Awaitable[object]) -> None:
+        task = asyncio.ensure_future(work)
+        self._tasks.add(task)
+        task.add_done_callback(self._task_done)
+
+    def _task_done(self, task: asyncio.Future[object]) -> None:
         self._tasks.discard(task)
         if not task.cancelled() and (exc := task.exception()) is not None:
-            log.error("control: async handler failed", exc_info=exc)
+            log.error("control: background task failed", exc_info=exc)
 
     # --- watchdog -------------------------------------------------------------------------
 
     def check_watchdog(self) -> None:
-        """Fire ``on_hang`` if the heartbeat is overdue. Called periodically by `start`."""
+        """Fire ``on_hang`` if the heartbeat is overdue, and close released clients that
+        stayed. Called periodically by `start`."""
+        self._close_survivors()
         if self._last_beat is None or self._clock() - self._last_beat < self._hang_after:
             return
         self._last_beat = None
@@ -227,6 +235,14 @@ class ControlChannel:
                 self._on_hang()
             except Exception:
                 log.exception("control: on_hang failed")
+
+    def _close_survivors(self) -> None:
+        for client, since in list(self._released.items()):
+            if since is None or self._clock() - since < REJOIN_AFTER_S:
+                continue
+            self._released[client] = None
+            log.warning("control: a released client is still connected; closing it")
+            self._run(client.close())
 
     async def _watchdog_loop(self, interval: float) -> None:
         while True:
