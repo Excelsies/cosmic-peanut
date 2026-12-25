@@ -307,9 +307,14 @@ Shell → host:
   heartbeat or a new connection, a page that stays frozen then stays so until the app is relaunched.
 - `enable` forgets that visualizer's hang, and removing its repo forgets those of all its
   visualizers, so the next one is a first hang again.
-- Before each such reload the host releases the page (nothing it still sends counts, and the notice
-  waits for the new one); a released page still connected 10 s later (the kill never happened) has
-  its socket closed, so it reconnects and is watched again.
+- Before each such reload the host releases the page: nothing it still sends counts, and the notice
+  waits for the new one. A released page still connected 10 s after the kill was requested (the
+  kill has not happened yet, or it failed) has its socket closed, so it reconnects and is watched
+  again. The same 10 s applies to a page released by the hidden unload (see "Free memory when
+  hidden").
+- Known limit: if the GUI thread, which carries out the kill, stalls for more than 10 s while the
+  old page is still running, that page can rejoin and take the "restarted" notice, and a further
+  silence would count as a second hang.
 
 This cannot loop: in any 60 s a visualizer gets at most one restart and one disable, a disabled one
 is only enabled by the user, and everything else shares one reload. A visualizer that freezes less

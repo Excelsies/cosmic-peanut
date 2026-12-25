@@ -20,7 +20,8 @@ log = logging.getLogger(__name__)
 
 MAX_MESSAGE_BYTES = 64 * 1024
 HANG_AFTER_S = 2.0
-# A released client still connected after this long was never ended: close it, so it rejoins.
+# A released client still connected this long after the release has not been ended (yet, or at
+# all): close it, so it rejoins.
 REJOIN_AFTER_S = 10.0
 
 
@@ -131,8 +132,9 @@ class ControlChannel:
     def release(self) -> None:
         """The host is about to end the shell's process: stop counting and watching its clients
         now, and ignore whatever they still send. No heartbeat is missed, and the next shell
-        starts as visible. One that is still connected `REJOIN_AFTER_S` later (the end failed)
-        is closed by `check_watchdog`, so its page reconnects and is heard again."""
+        starts as visible. One that is still connected `REJOIN_AFTER_S` later (the end has not
+        happened yet, or failed) is closed by `check_watchdog`, so its page reconnects and is
+        heard again."""
         for client in list(self._clients):
             self._released[client] = self._clock()
             self.disconnect(client)

@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Callable
-from typing import Any
+from typing import Any, cast
 
 import aiohttp
 import pytest
@@ -434,6 +434,71 @@ async def test_a_released_client_that_stays_connected_is_closed_so_it_can_join_a
     assert rec.hangs == 0
     channel.handle_text(c, '{"type":"select","key":"a/b"}')
     assert rec.messages == []  # this socket stays unheard
+
+
+class EndingSocket(FakeClient):
+    """A client for `serve` whose receive loop ends when `ended` is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ended = asyncio.Event()
+
+    def __aiter__(self) -> "EndingSocket":
+        return self
+
+    async def __anext__(self) -> aiohttp.WSMessage:
+        await self.ended.wait()
+        raise StopAsyncIteration
+
+
+@pytest.mark.asyncio
+async def test_a_released_client_that_has_gone_is_forgotten(
+    channel: ControlChannel, clock: FakeClock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The kill worked: there is nothing left to close or to report."""
+    c = EndingSocket()
+    serving = asyncio.create_task(channel.serve(cast(web.WebSocketResponse, c)))
+    await wait_for(lambda: channel.client_count == 1)
+    channel.release()
+    c.ended.set()
+    await serving
+    clock.now += REJOIN_AFTER_S
+    with caplog.at_level(logging.DEBUG, logger="tidalviz.transport.control"):
+        channel.check_watchdog()
+        await asyncio.sleep(0)
+    assert not c.closed
+    assert not caplog.records
+
+
+class SlowToClose(FakeClient):
+    """Its `close` does not return until `done` is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.closes = 0
+        self.done = asyncio.Event()
+
+    async def close(self) -> bool:
+        self.closes += 1
+        await self.done.wait()
+        return await super().close()
+
+
+@pytest.mark.asyncio
+async def test_a_survivor_that_is_slow_to_close_is_closed_once(
+    channel: ControlChannel, clock: FakeClock
+) -> None:
+    c = SlowToClose()
+    channel.connect(c)
+    channel.release()
+    clock.now += REJOIN_AFTER_S
+    for _ in range(3):
+        channel.check_watchdog()
+        await asyncio.sleep(0)
+        clock.now += REJOIN_AFTER_S
+    assert c.closes == 1
+    c.done.set()
+    await channel.close()
 
 
 @pytest.mark.asyncio
