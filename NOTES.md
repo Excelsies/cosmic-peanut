@@ -332,6 +332,18 @@ spike (`.tmp/player-spike`, throwaway) before this was written:
   and the host without GTK or WebKit rises slowly, 20 to 22-23 MB in use from 100 to 1300 shell
   connects.
 
+- **Left out: WebKit's own memory limit** (`WebKitMemoryPressureSettings`), which releases what the
+  web process keeps after switches while the window is shown. It compares the process's resident set
+  with the limit at every poll, and that number follows paging: 52-211 MB for Bars alone, 90-232
+  after 20 switches, so no limit tells the two apart. A release at every 300 s poll does free memory
+  (six minutes after 20 switches, web GPU 356 -> 168 MiB at 2560x1440 and 688 -> 356 at 3840x2160,
+  one or two hidden runs each), but all six releases seen in Bars came with a frame gap of 27-93 ms.
+  Without it, ten minutes of Bars had no gap over 45 ms.
+- **Hang recovery can fire on a busy machine:** in three hidden runs beside other heavy work and
+  swapping, one of them without the limit above, the shell sent no heartbeat for 2 s, so the host
+  restarted the web process and disabled the visualizer that was showing (Halo twice, Bars once).
+  It stays disabled until it is enabled again.
+
 ### Arena count and skipped analysis hops
 
 A skipped (dropped) hop is picture data: analysis fell behind and went straight to the newest
