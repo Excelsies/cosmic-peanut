@@ -341,10 +341,10 @@ spike (`.tmp/player-spike`, throwaway) before this was written:
   Without it, ten minutes of Bars had no gap over 45 ms.
 - **Hang recovery can fire on a busy machine:** in three hidden runs beside other heavy work and
   swapping, one of them without the limit above, the shell of a healthy visualizer sent no
-  heartbeat for 2 s (Halo twice, Bars once). So one hang only restarts the web process with the
-  same visualizer; it is disabled when it freezes again within 60 s (docs/protocols.md, "Hang
-  recovery"). Two such stalls within a minute still disable a healthy one until it is enabled
-  again.
+  heartbeat for 2 s (Halo twice, Bars once). So a visualizer's first hang only restarts the web
+  process with it still active; it is disabled when it freezes again within 60 s
+  (docs/protocols.md, "Hang recovery"). Two such stalls of one visualizer within a minute still
+  disable a healthy one until it is enabled again.
 
 ### Arena count and skipped analysis hops
 

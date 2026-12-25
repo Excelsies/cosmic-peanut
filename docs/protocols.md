@@ -294,15 +294,23 @@ Shell → host:
 | `playerClear` | — stop and empty the queue |
 | `openPermissions` | — user pressed the permission-help button; on macOS the host opens System Settings at the audio-capture privacy pane (Linux capture needs no permission: ignored) |
 
-**Hang recovery.** The first hang reloads the web view with the same visualizer, which stays
-enabled, and sends the new shell a `status` (`warn`): `The visualizer stopped responding, so
-Tidalviz restarted it.` Hangs no more than 60 s apart (measured from the last reload) form one run.
-If the visualizer showing at a hang was also showing at the previous hang of the run, it is disabled
-(saved), the web view is reloaded without it and the shell gets `disabled`. Another visualizer gets
-the restart first. A run has at most 4 reloads (two visualizers, each restarted once and then
-disabled), then no more until a hang more than 60 s after the last reload starts a new run. With no
-active visualizer a run has one reload and no notice. On Linux a closing window is never reloaded;
-neither a hidden shell nor a page the host ended on purpose counts as hung.
+**Hang recovery.** The host remembers, for 60 s, each hang reload and the visualizer showing at it
+(the saved `active`).
+
+- A visualizer's first hang reloads the web view with it still active and enabled, and sends the new
+  shell a `status` (`warn`): `The visualizer stopped responding, so Tidalviz restarted it.`
+- If it hangs again within 60 s of that reload (60 s exactly is within), whatever hung in between,
+  it is disabled (saved), the web view is reloaded without it and the shell gets `disabled`.
+- With nothing to disable (no `active` visualizer, or one that is disabled or not installed, as when
+  a reloaded page freezes before its shell has sent `select`) there is one reload per 60 s and no
+  notice. A further hang within that time is not reloaded, and since the watchdog only re-arms on a
+  heartbeat or a new connection, a page that stays frozen then stays so until the app is relaunched.
+- `enable` forgets that visualizer's hang, so its next one is a first hang again.
+
+This cannot loop: in any 60 s a visualizer gets at most one restart and one disable, a disabled one
+is only enabled by the user, and everything else shares one reload. A visualizer that freezes less
+often than once a minute is restarted each time and never disabled. On Linux a closing window is
+never reloaded; neither a hidden shell nor a page the host ended on purpose counts as hung.
 
 Persisted settings change in memory at once; the file write (atomic, fsynced) runs on one worker thread, never the event loop. Writes are ordered and coalesce: a burst saves only the newest state, and the host's stop flushes the last one (bounded wait). A failed write logs a warning (path and error, never sent to the shell) and the next change tries again. A kill or crash within a few milliseconds of a change can lose that change (it used to be on disk before the handler returned); a normal quit flushes it.
 
