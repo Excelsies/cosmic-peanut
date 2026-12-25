@@ -476,7 +476,7 @@ async def test_dev_folder_becomes_active_and_hot_reloads(tmp_path: Path, window:
 
 
 @pytest.mark.asyncio
-async def test_missed_heartbeats_disable_the_active_visualizer_and_recover(
+async def test_missed_heartbeats_restart_the_active_visualizer_then_disable_it(
     tmp_path: Path, window: FakeWindow, http
 ):
     h = Host(
@@ -498,8 +498,17 @@ async def test_missed_heartbeats_disable_the_active_visualizer_and_recover(
         again = await connect(h, http)  # the reloaded web view reconnects
         hello = await again.next_json("hello")
         orbit = next(v for v in hello["visualizers"] if v["key"] == "builtin/orbit")
+        assert orbit["disabled"] is False  # once may be a busy computer: restarted
+        assert "restarted" in (await again.next_json("status"))["text"]
+        await asyncio.sleep(0.8)  # silent again, well within a minute
+        assert window.calls.count("recover") == 2
+        await again.ws.close()
+
+        third = await connect(h, http)
+        hello = await third.next_json("hello")
+        orbit = next(v for v in hello["visualizers"] if v["key"] == "builtin/orbit")
         assert orbit["disabled"] is True
-        disabled = await again.next_json("disabled")
+        disabled = await third.next_json("disabled")
         assert disabled["key"] == "builtin/orbit" and "froze" in disabled["reason"]
     finally:
         await h.stop()

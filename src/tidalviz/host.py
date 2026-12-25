@@ -53,7 +53,11 @@ CLICK_INTERVAL_S = 2.0
 # Between clicks for new plugin iframes: under any two switches, over a burst of requests.
 EARLY_CLICK_INTERVAL_S = 0.1
 MAX_NOTICES = 20  # statuses kept for a shell that has not connected yet
-RECOVER_INTERVAL_S = 60.0  # a web view that keeps failing after a reload must not loop
+RECOVER_INTERVAL_S = 60.0  # hangs no further apart than this are one run of trouble
+# A web view that keeps failing must not loop: reloads in one run. Enough for two visualizers to
+# be restarted once and disabled on the next freeze.
+MAX_RECOVERS = 4
+RESTARTED_TEXT = "The visualizer stopped responding, so Tidalviz restarted it."
 STATS_INTERVAL_S = 1.0
 SCALE_WAIT_S = 0.25  # `hello` and the stats tick never wait longer for Hyprland's scale
 MONITOR_READS_S = (0.0, 0.05, 0.15, 0.4)  # after a show or a move: the pause before each
@@ -151,6 +155,7 @@ class Host:
         bench_key: str | None = None,
         watch_hyprland: bool = False,
         web_process: WebProcess | None = None,
+        clock: Callable[[], float] = time.monotonic,  # times hang recovery
     ) -> None:
         root.mkdir(parents=True, exist_ok=True)
         self.settings = Settings(root / "settings.json")
@@ -183,7 +188,10 @@ class Host:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._last_click = -CLICK_INTERVAL_S
         self._last_early_click = -EARLY_CLICK_INTERVAL_S
-        self._last_recover = -RECOVER_INTERVAL_S
+        self._clock = clock
+        self._last_recover = float("-inf")
+        self._recovers = 0  # reloads in the current run of hangs
+        self._hung_key: str | None = None  # the visualizer showing at the last of them
         self._throttled: bool | None = None
         self._refresh_hz = 0.0
         self._scale = 0.0  # the window's monitor's true scale (Hyprland), 0 = unknown
@@ -433,7 +441,8 @@ class Host:
 
     def window_closing(self) -> None:
         """On the loop: the window is about to go. A closed window reads as visible (no doubt
-        counts as hidden), which must not reload its page."""
+        counts as hidden), which must not reload its page, and a page going silent is no hang."""
+        self._closing = True
         if self._unload is not None:
             self._unload.close()
 
@@ -464,17 +473,24 @@ class Host:
         return {"type": "windowVisibility", "visible": self._window_visible}
 
     def _on_hang(self) -> None:
-        """No heartbeat for 2 s: a plugin froze the shared WebContent process (spike).
-        Disable the active visualizer so the reload doesn't hang again, then kill-and-reset."""
-        now = time.monotonic()
-        if now - self._last_recover < RECOVER_INTERVAL_S:
+        """No heartbeat for 2 s: a plugin froze the shared WebContent process (spike), or the
+        computer is too busy to run it. Kill-and-reset; the active visualizer is disabled only if
+        it was also showing at the last hang, at most `RECOVER_INTERVAL_S` ago."""
+        if self._closing:
+            return
+        now = self._clock()
+        if now - self._last_recover > RECOVER_INTERVAL_S:
+            self._recovers, self._hung_key = 0, None
+        key = self.settings.data["active"]
+        # With nothing to disable, one reload is all a run gets.
+        if self._recovers >= (MAX_RECOVERS if key is not None else 1):
             log.warning(
-                "shell stopped responding again within %.0f s; not reloading", RECOVER_INTERVAL_S
+                "shell stopped responding again (%d reloads); not reloading", self._recovers
             )
             return
         self._last_recover = now
-        key = self.settings.data["active"]
-        if key is not None:
+        self._recovers += 1
+        if key is not None and key == self._hung_key:
             self.registry.disable(key)
             self._notices.append(
                 {
@@ -483,7 +499,12 @@ class Host:
                     "reason": "It froze the window, so Tidalviz reloaded without it.",
                 }
             )
-        log.warning("shell stopped responding; recovering (disabled %s)", key)
+            log.warning("shell stopped responding again; disabled %s and recovering", key)
+        else:
+            if key is not None:
+                self._notices.append({"type": "status", "level": "warn", "text": RESTARTED_TEXT})
+            log.warning("shell stopped responding; recovering (showing %s)", key)
+        self._hung_key = key
         self.window.recover_webview()
 
     def _on_client_count(self, n: int) -> None:

@@ -57,6 +57,7 @@ async def test_the_reloaded_shell_is_watched_again_and_keeps_its_plugin(
     assert window.calls == []
     await settle(0.6)
     assert window.calls == ["recover"]  # silent now: a real hang is still caught
+    assert not any(v["disabled"] for v in h.visualizers())  # the end was no first hang
 
 
 @pytest.mark.asyncio
